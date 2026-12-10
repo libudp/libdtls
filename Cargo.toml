@@ -2,7 +2,7 @@
 name = "libudp-dtls"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.86"
+rust-version = "1.89"
 description = "A series of tools for libudp to assist in DTLS layer"
 license = "Apache-2.0"
 repository = "https://github.com/libudp/libdtls"
@@ -15,5 +15,6 @@ undocumented_unsafe_blocks = "warn"
 
 [dependencies]
 bytes = "1.12.2"
+dimpl = { version = "0.9.0", default-features = false, features = ["aws-lc-rs"] }
 libudp = "0.7.1"
 log = { version = "0.4.35", features = ["kv"] }
