@@ -1,0 +1,19 @@
+[package]
+name = "libudp-dtls"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.86"
+description = "A series of tools for libudp to assist in DTLS layer"
+license = "Apache-2.0"
+repository = "https://github.com/libudp/libdtls"
+keywords = ["dtls", "udp", "network", "socket", "tls"]
+categories = ["network-programming", "cryptography", "asynchronous"]
+exclude = [".github"]
+
+[lints.clippy]
+undocumented_unsafe_blocks = "warn"
+
+[dependencies]
+bytes = "1.12.2"
+libudp = "0.7.1"
+log = { version = "0.4.35", features = ["kv"] }
