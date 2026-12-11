@@ -25,3 +25,5 @@ mod security_manager;
 
 pub use default_security_manager_builder::DefaultSecurityManagerBuilder;
 pub use security_manager::SecurityManager;
+
+pub use rustls_platform_verifier;

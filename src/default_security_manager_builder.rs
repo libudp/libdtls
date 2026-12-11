@@ -15,6 +15,8 @@
  */
 
 use crate::SecurityManager;
+use rustls::client::danger::ServerCertVerifier;
+use rustls::server::danger::ClientCertVerifier;
 use std::sync::Arc;
 
 /// Used to create a new [`SecurityManager`] instance, which is shared by the
@@ -46,8 +48,33 @@ impl DefaultSecurityManagerBuilder {
         Self {
             manager: SecurityManager {
                 session_limit: 1024,
+                issuer_manager: None,
+                accept_issuer_manager: None,
             },
         }
+    }
+
+    /// Sets the verifier of the server certificate on a connected socket, which checks it against the endpoint of the
+    /// [`SecurityHandler`](crate::handle::SecurityHandler). A server that sends no certificate fails the handshake.
+    ///
+    /// Default: the roots of the operating system, with
+    /// [`Verifier`](rustls_platform_verifier::Verifier)
+    pub fn set_issuer_manager(mut self, manager: Arc<dyn ServerCertVerifier>) -> Self {
+        self.manager.issuer_manager = Some(manager);
+        self
+    }
+
+    /// Sets the verifier of the client certificates on a socket that is not connected. A client that sends no
+    /// certificate fails the handshake, unless the verifier allows it with
+    /// [`client_auth_mandatory`](ClientCertVerifier::client_auth_mandatory).
+    ///
+    /// Without a verifier the client certificates are not verified, even when the engine configuration requires them
+    /// with [`require_client_certificate`](dimpl::Config::require_client_certificate).
+    ///
+    /// Default: `None`
+    pub fn set_accept_issuer_manager(mut self, manager: Arc<dyn ClientCertVerifier>) -> Self {
+        self.manager.accept_issuer_manager = Some(manager);
+        self
     }
 
     /// Sets the maximum number of sessions of a channel, one for each remote address. Once the limit is reached, the
@@ -73,6 +100,8 @@ mod tests {
     fn build() {
         let manager = DefaultSecurityManagerBuilder::new().build();
         assert_eq!(manager.session_limit(), 1024);
+        assert!(manager.issuer_manager().is_none());
+        assert!(manager.accept_issuer_manager().is_none());
 
         let manager = DefaultSecurityManagerBuilder::new()
             .set_session_limit(0)

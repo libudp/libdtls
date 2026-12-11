@@ -18,6 +18,8 @@ bytes = "1.12.2"
 dimpl = { version = "0.9.0", default-features = false, features = ["aws-lc-rs"] }
 libudp = "0.8.1"
 log = { version = "0.4.35", features = ["kv"] }
+rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "std"] }
+rustls-platform-verifier = "0.7.1"
 
 [dev-dependencies]
 rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs"] }

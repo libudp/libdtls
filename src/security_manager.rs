@@ -14,16 +14,33 @@
  * limitations under the License.
  */
 
+use rustls::client::danger::ServerCertVerifier;
+use rustls::server::danger::ClientCertVerifier;
+use std::sync::Arc;
+
 /// Settings of the [`SecurityHandler`](crate::handle::SecurityHandler) of every channel, created with
 /// [`DefaultSecurityManagerBuilder`](crate::DefaultSecurityManagerBuilder).
 #[derive(Clone, Debug)]
 pub struct SecurityManager {
     pub(crate) session_limit: usize,
+    pub(crate) issuer_manager: Option<Arc<dyn ServerCertVerifier>>,
+    pub(crate) accept_issuer_manager: Option<Arc<dyn ClientCertVerifier>>,
 }
 
 impl SecurityManager {
     /// The maximum number of sessions of a channel, one for each remote address. `0` means no limit.
     pub fn session_limit(&self) -> usize {
         self.session_limit
+    }
+
+    /// The verifier of the server certificate on a connected socket, or `None` if the roots of the operating system
+    /// are used.
+    pub fn issuer_manager(&self) -> Option<&Arc<dyn ServerCertVerifier>> {
+        self.issuer_manager.as_ref()
+    }
+
+    /// The verifier of the client certificates on a socket that is not connected, or `None` if they are not verified.
+    pub fn accept_issuer_manager(&self) -> Option<&Arc<dyn ClientCertVerifier>> {
+        self.accept_issuer_manager.as_ref()
     }
 }

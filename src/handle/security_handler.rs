@@ -24,6 +24,11 @@ use libudp::Message;
 use libudp::entities::channel::middleman::DatagramChannel;
 use libudp::hooks::{EventListener, ListenerAdapter};
 use libudp::utils::concurrent::enqueue;
+use rustls::client::danger::ServerCertVerifier;
+use rustls::crypto::aws_lc_rs;
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::server::danger::ClientCertVerifier;
+use rustls_platform_verifier::Verifier;
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::mem;
@@ -49,11 +54,19 @@ use std::time::Instant;
 /// `close_notify` alert from a remote address fires a [`SecurityInactiveEvent`], and the end of a session without it
 /// fires a [`SecurityShutdownEvent`], unless this side closed the channel first. On a connected socket both close the
 /// channel.
+///
+/// The client verifies the certificate of the server with the
+/// [`issuer_manager`](SecurityManager::issuer_manager) against the [`endpoint`](SecurityHandler::set_endpoint), and
+/// the server verifies the certificates of the clients with the
+/// [`accept_issuer_manager`](SecurityManager::accept_issuer_manager), if one is set. Only the leaf certificate is
+/// verified, because the engine does not keep the rest of the chain. A certificate that fails fires a
+/// [`SecurityInvalidEvent`] without an alert to the remote address.
 #[derive(Debug)]
 pub struct SecurityHandler {
     config: Arc<Config>,
     certificate: DtlsCertificate,
     manager: Arc<SecurityManager>,
+    endpoint: Option<ServerName<'static>>,
     mapping: Arc<Mutex<Mapping>>,
     closed: bool,
 }
@@ -67,9 +80,17 @@ struct Mapping {
 #[derive(Debug)]
 struct Session {
     engine: Dtls,
+    issuer_manager: Option<IssuerManager>,
+    verified: bool,
     ready: bool,
     queue: VecDeque<BytesMut>,
     timeout: Instant,
+}
+
+#[derive(Debug)]
+enum IssuerManager {
+    Connect(Arc<dyn ServerCertVerifier>, ServerName<'static>),
+    Accept(Arc<dyn ClientCertVerifier>),
 }
 
 impl SecurityHandler {
@@ -84,9 +105,18 @@ impl SecurityHandler {
             config,
             certificate,
             manager,
+            endpoint: None,
             mapping: Arc::default(),
             closed: false,
         }
+    }
+
+    /// Sets the name of the server that its certificate is verified against, on a connected socket.
+    ///
+    /// Default: the IP address of the [`remote_address`](DatagramChannel::remote_address)
+    pub fn set_endpoint(mut self, endpoint: ServerName<'static>) -> Self {
+        self.endpoint = Some(endpoint);
+        self
     }
 
     /// The [`SecurityManager`] with the settings of this handler.
@@ -101,10 +131,27 @@ impl SecurityHandler {
     ) -> io::Result<()> {
         let mut engine = self.engine();
         engine.set_active(true);
-        let result = engine.handle_timeout(Instant::now());
+        let endpoint = self
+            .endpoint
+            .clone()
+            .unwrap_or_else(|| ServerName::from(address.ip()));
+        let manager = match &self.manager.issuer_manager {
+            Some(manager) => Ok(Arc::clone(manager)),
+            None => Verifier::new(Arc::new(aws_lc_rs::default_provider()))
+                .map(|verifier| Arc::new(verifier) as Arc<dyn ServerCertVerifier>),
+        };
+        let (manager, result) = match manager {
+            Ok(manager) => (
+                Some(IssuerManager::Connect(manager, endpoint)),
+                engine.handle_timeout(Instant::now()).map_err(invalid),
+            ),
+            Err(error) => (None, Err(io::Error::new(io::ErrorKind::InvalidData, error))),
+        };
         let timeout = {
             let mut mapping = lock(&self.mapping);
-            mapping.sessions.insert(address, Session::new(engine));
+            mapping
+                .sessions
+                .insert(address, Session::new(engine, manager));
             mapping.execute(channel, address, result)
         };
         schedule(&self.mapping, &self.config, channel, timeout);
@@ -130,7 +177,8 @@ impl Mapping {
         let engine = &mut self.sessions.get_mut(&address)?.engine;
         let result = engine
             .handle_timeout(Instant::now())
-            .and_then(|()| engine.handle_packet(message.data()));
+            .and_then(|()| engine.handle_packet(message.data()))
+            .map_err(invalid);
         self.execute(channel, address, result)
     }
 
@@ -138,7 +186,7 @@ impl Mapping {
         &mut self,
         channel: &mut DatagramChannel<Message, Message>,
         address: SocketAddr,
-        result: Result<(), dimpl::Error>,
+        result: io::Result<()>,
     ) -> Option<Instant> {
         let session = self.sessions.get_mut(&address)?;
         match result.and_then(|()| flush(session, channel, address)) {
@@ -147,11 +195,11 @@ impl Mapping {
                 channel.on_generic_event(Box::new(SecurityInactiveEvent::new(address)));
             }
             Err(error) if session.ready => {
-                let event = SecurityShutdownEvent::new(address, invalid(error));
+                let event = SecurityShutdownEvent::new(address, error);
                 channel.on_generic_event(Box::new(event));
             }
             Err(error) => {
-                let event = SecurityInvalidEvent::new(address, invalid(error));
+                let event = SecurityInvalidEvent::new(address, error);
                 channel.on_generic_event(Box::new(event));
             }
         }
@@ -164,12 +212,35 @@ impl Mapping {
 }
 
 impl Session {
-    fn new(engine: Dtls) -> Self {
+    fn new(engine: Dtls, issuer_manager: Option<IssuerManager>) -> Self {
         Self {
             engine,
+            issuer_manager,
+            verified: false,
             ready: false,
             queue: VecDeque::new(),
             timeout: Instant::now(),
+        }
+    }
+}
+
+impl IssuerManager {
+    fn verify(&self, certificate: &[u8]) -> io::Result<()> {
+        let certificate = CertificateDer::from(certificate);
+        let now = UnixTime::now();
+        let result = match self {
+            Self::Connect(manager, endpoint) => manager
+                .verify_server_cert(&certificate, &[], endpoint, &[], now)
+                .map(drop),
+            Self::Accept(manager) => manager.verify_client_cert(&certificate, &[], now).map(drop),
+        };
+        result.map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+    }
+
+    fn is_mandatory(&self) -> bool {
+        match self {
+            Self::Connect(..) => true,
+            Self::Accept(manager) => manager.client_auth_mandatory(),
         }
     }
 }
@@ -205,7 +276,8 @@ impl ListenerAdapter<Message, Message> for SecurityHandler {
                 {
                     return Ok(());
                 }
-                let session = Session::new(self.engine());
+                let manager = self.manager.accept_issuer_manager.clone();
+                let session = Session::new(self.engine(), manager.map(IssuerManager::Accept));
                 mapping.sessions.insert(message.address(), session);
             }
             mapping.unwrap(channel, message)
@@ -257,7 +329,8 @@ impl ListenerAdapter<Message, Message> for SecurityHandler {
             let result = engine
                 .handle_timeout(Instant::now())
                 .and_then(|()| engine.send_application_data(message.data()))
-                .map(drop);
+                .map(drop)
+                .map_err(invalid);
             mapping.execute(channel, address, result)
         };
         schedule(&self.mapping, &self.config, channel, timeout);
@@ -274,7 +347,8 @@ impl ListenerAdapter<Message, Message> for SecurityHandler {
                     let engine = &mut session.engine;
                     let result = engine
                         .handle_timeout(Instant::now())
-                        .and_then(|()| engine.close());
+                        .and_then(|()| engine.close())
+                        .map_err(invalid);
                     mapping.execute(channel, address, result);
                 }
             }
@@ -288,7 +362,7 @@ fn flush(
     session: &mut Session,
     channel: &mut DatagramChannel<Message, Message>,
     address: SocketAddr,
-) -> Result<bool, dimpl::Error> {
+) -> io::Result<bool> {
     let mut buffer = vec![0; usize::from(u16::MAX)];
     let mut written = false;
     let mut closed = false;
@@ -302,6 +376,12 @@ fn flush(
             }
             Output::BufferTooSmall { needed } => buffer.resize(needed, 0),
             Output::Timeout(timeout) => break timeout,
+            Output::PeerCert(certificate) => {
+                if let Some(manager) = &session.issuer_manager {
+                    manager.verify(certificate)?;
+                    session.verified = true;
+                }
+            }
             Output::Connected => set_handshake_success(session, channel, address)?,
             Output::ApplicationData(data) => {
                 channel.on_message_received(Message::new(BytesMut::from(data), address));
@@ -320,10 +400,20 @@ fn set_handshake_success(
     session: &mut Session,
     channel: &mut DatagramChannel<Message, Message>,
     address: SocketAddr,
-) -> Result<(), dimpl::Error> {
-    if mem::replace(&mut session.ready, true) {
+) -> io::Result<()> {
+    if session.ready {
         return Ok(());
     }
+    if !session.verified
+        && session
+            .issuer_manager
+            .as_ref()
+            .is_some_and(IssuerManager::is_mandatory)
+    {
+        let error = rustls::Error::NoCertificatesPresented;
+        return Err(io::Error::new(io::ErrorKind::InvalidData, error));
+    }
+    session.ready = true;
     let protocol = session
         .engine
         .protocol_version()
@@ -333,7 +423,10 @@ fn set_handshake_success(
         channel.on_ready();
     }
     for data in mem::take(&mut session.queue) {
-        session.engine.send_application_data(&data)?;
+        session
+            .engine
+            .send_application_data(&data)
+            .map_err(invalid)?;
     }
     Ok(())
 }
@@ -383,7 +476,7 @@ fn schedule(
                 .collect();
             for address in addresses {
                 if let Some(session) = guard.sessions.get_mut(&address) {
-                    let result = session.engine.handle_timeout(now);
+                    let result = session.engine.handle_timeout(now).map_err(invalid);
                     guard.execute(&mut channel, address, result);
                 }
             }
@@ -412,7 +505,10 @@ mod tests {
     use crate::DefaultSecurityManagerBuilder;
     use libudp::events::GenericEvent;
     use libudp::{DefaultSocketManagerBuilder, SocketManager};
-    use rcgen::{CertifiedKey, generate_simple_self_signed};
+    use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair};
+    use rustls::RootCertStore;
+    use rustls::client::WebPkiServerVerifier;
+    use rustls::server::WebPkiClientVerifier;
     use std::net::UdpSocket;
     use std::sync::mpsc::{self, Sender};
     use std::time::Duration;
@@ -491,24 +587,47 @@ mod tests {
         }
     }
 
-    fn certificate() -> DtlsCertificate {
-        let CertifiedKey { cert, signing_key } =
-            generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+    fn issuer() -> CertifiedIssuer<'static, KeyPair> {
+        let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        CertifiedIssuer::self_signed(params, KeyPair::generate().unwrap()).unwrap()
+    }
+
+    fn certificate(issuer: &CertifiedIssuer<'static, KeyPair>) -> DtlsCertificate {
+        let key = KeyPair::generate().unwrap();
+        let certificate = CertificateParams::new(vec!["localhost".to_owned()])
+            .unwrap()
+            .signed_by(&key, issuer)
+            .unwrap();
         DtlsCertificate {
-            certificate: cert.der().to_vec(),
-            private_key: signing_key.serialize_der(),
+            certificate: certificate.der().to_vec(),
+            private_key: key.serialize_der(),
         }
     }
 
+    fn roots(issuer: &CertifiedIssuer<'static, KeyPair>) -> Arc<RootCertStore> {
+        let mut roots = RootCertStore::empty();
+        roots.add(issuer.der().clone()).unwrap();
+        Arc::new(roots)
+    }
+
+    fn accept_issuer_manager(
+        issuer: &CertifiedIssuer<'static, KeyPair>,
+    ) -> Arc<dyn ClientCertVerifier> {
+        let provider = Arc::new(aws_lc_rs::default_provider());
+        WebPkiClientVerifier::builder_with_provider(roots(issuer), provider)
+            .build()
+            .unwrap()
+    }
+
     fn socket_accept_manager(
-        session_limit: usize,
+        issuer: &CertifiedIssuer<'static, KeyPair>,
+        security: DefaultSecurityManagerBuilder,
         callback: Sender<String>,
     ) -> (SocketManager, SocketAddr) {
         let config = Arc::new(Config::default());
-        let certificate = certificate();
-        let security = DefaultSecurityManagerBuilder::new()
-            .set_session_limit(session_limit)
-            .build();
+        let certificate = certificate(issuer);
+        let security = security.build();
         let manager = DefaultSocketManagerBuilder::new()
             .set_local_address("127.0.0.1:0".parse().unwrap())
             .add_event_listener_provider(move || {
@@ -530,13 +649,20 @@ mod tests {
 
     fn socket_connect_manager(
         config: Config,
+        issuer: &CertifiedIssuer<'static, KeyPair>,
         address: SocketAddr,
         payload: Vec<u8>,
         callback: Sender<String>,
     ) -> SocketManager {
         let config = Arc::new(config);
-        let certificate = certificate();
-        let security = DefaultSecurityManagerBuilder::new().build();
+        let certificate = certificate(issuer);
+        let provider = Arc::new(aws_lc_rs::default_provider());
+        let verifier = WebPkiServerVerifier::builder_with_provider(roots(issuer), provider)
+            .build()
+            .unwrap();
+        let security = DefaultSecurityManagerBuilder::new()
+            .set_issuer_manager(verifier)
+            .build();
         DefaultSocketManagerBuilder::new()
             .set_local_address("127.0.0.1:0".parse().unwrap())
             .set_remote_address(address)
@@ -546,6 +672,7 @@ mod tests {
                     certificate.clone(),
                     Arc::clone(&security),
                 )
+                .set_endpoint(ServerName::try_from("localhost").unwrap())
             })
             .add_event_listener_provider(move || TestHandler {
                 callback: callback.clone(),
@@ -564,10 +691,13 @@ mod tests {
 
     #[test]
     fn echo() {
+        let issuer = issuer();
         let (sender, server_events) = mpsc::channel();
-        let (_server, address) = socket_accept_manager(1024, sender);
+        let security = DefaultSecurityManagerBuilder::new();
+        let (_server, address) = socket_accept_manager(&issuer, security, sender);
         let (sender, client_events) = mpsc::channel();
-        let _client = socket_connect_manager(Config::default(), address, b"ping".to_vec(), sender);
+        let payload = b"ping".to_vec();
+        let _client = socket_connect_manager(Config::default(), &issuer, address, payload, sender);
 
         assert_eq!(
             client_events.recv_timeout(TIMEOUT).unwrap(),
@@ -588,11 +718,13 @@ mod tests {
 
     #[test]
     fn echo_large() {
+        let issuer = issuer();
         let (sender, _server_events) = mpsc::channel();
-        let (_server, address) = socket_accept_manager(1024, sender);
+        let security = DefaultSecurityManagerBuilder::new();
+        let (_server, address) = socket_accept_manager(&issuer, security, sender);
         let payload = (0..1100).map(|index| (index % 251) as u8).collect();
         let (sender, client_events) = mpsc::channel();
-        let _client = socket_connect_manager(Config::default(), address, payload, sender);
+        let _client = socket_connect_manager(Config::default(), &issuer, address, payload, sender);
 
         assert!(
             client_events
@@ -608,7 +740,8 @@ mod tests {
         let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
         let address = socket.local_addr().unwrap();
         let (sender, client_events) = mpsc::channel();
-        let _client = socket_connect_manager(handshake_config(), address, Vec::new(), sender);
+        let config = handshake_config();
+        let _client = socket_connect_manager(config, &issuer(), address, Vec::new(), sender);
 
         assert_eq!(
             client_events.recv_timeout(TIMEOUT).unwrap(),
@@ -618,10 +751,13 @@ mod tests {
 
     #[test]
     fn session_limit() {
+        let issuer = issuer();
         let (sender, server_events) = mpsc::channel();
-        let (_server, address) = socket_accept_manager(1, sender);
+        let security = DefaultSecurityManagerBuilder::new().set_session_limit(1);
+        let (_server, address) = socket_accept_manager(&issuer, security, sender);
         let (sender, first_events) = mpsc::channel();
-        let _first = socket_connect_manager(Config::default(), address, Vec::new(), sender);
+        let _first =
+            socket_connect_manager(Config::default(), &issuer, address, Vec::new(), sender);
         assert!(
             first_events
                 .recv_timeout(TIMEOUT)
@@ -630,7 +766,8 @@ mod tests {
         );
 
         let (sender, second_events) = mpsc::channel();
-        let _second = socket_connect_manager(handshake_config(), address, Vec::new(), sender);
+        let config = handshake_config();
+        let _second = socket_connect_manager(config, &issuer, address, Vec::new(), sender);
 
         assert_eq!(
             second_events.recv_timeout(TIMEOUT).unwrap(),
@@ -643,5 +780,54 @@ mod tests {
                 .starts_with("ready")
         );
         assert!(server_events.try_recv().is_err());
+    }
+
+    #[test]
+    fn unknown_issuer() {
+        let (sender, _server_events) = mpsc::channel();
+        let security = DefaultSecurityManagerBuilder::new();
+        let (_server, address) = socket_accept_manager(&issuer(), security, sender);
+        let (sender, client_events) = mpsc::channel();
+        let config = Config::default();
+        let _client = socket_connect_manager(config, &issuer(), address, Vec::new(), sender);
+
+        assert_eq!(
+            client_events.recv_timeout(TIMEOUT).unwrap(),
+            "invalid InvalidData"
+        );
+    }
+
+    #[test]
+    fn accept_issuer() {
+        let issuer = issuer();
+        let (sender, server_events) = mpsc::channel();
+        let security = DefaultSecurityManagerBuilder::new()
+            .set_accept_issuer_manager(accept_issuer_manager(&issuer));
+        let (_server, address) = socket_accept_manager(&issuer, security, sender);
+        let (sender, _client_events) = mpsc::channel();
+        let config = Config::default();
+        let _client = socket_connect_manager(config, &issuer, address, Vec::new(), sender);
+
+        assert_eq!(
+            server_events.recv_timeout(TIMEOUT).unwrap(),
+            "ready DTLS1_3"
+        );
+    }
+
+    #[test]
+    fn unknown_accept_issuer() {
+        let manager = accept_issuer_manager(&issuer());
+        let issuer = issuer();
+        let (sender, server_events) = mpsc::channel();
+        let security = DefaultSecurityManagerBuilder::new().set_accept_issuer_manager(manager);
+        let (_server, address) = socket_accept_manager(&issuer, security, sender);
+        let (sender, _client_events) = mpsc::channel();
+        let config = Config::default();
+        let _client = socket_connect_manager(config, &issuer, address, Vec::new(), sender);
+
+        assert_eq!(
+            server_events.recv_timeout(TIMEOUT).unwrap(),
+            "invalid InvalidData"
+        );
     }
 }
