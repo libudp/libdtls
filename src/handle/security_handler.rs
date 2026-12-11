@@ -45,7 +45,11 @@ use std::time::Instant;
 /// complete. If a handshake fails they get a [`SecurityInvalidEvent`] instead.
 ///
 /// The next listeners read and write plaintext messages, each one a single record. Messages written to a remote
-/// address before its handshake is complete are kept and sent after it.
+/// address before its handshake is complete are kept and sent after it. A message longer than the
+/// [`max_message_length`](SecurityManager::max_message_length) fails with
+/// [`InvalidInput`](io::ErrorKind::InvalidInput). The
+/// [`buffer_size`](libudp::DefaultSocketManagerBuilder::set_buffer_size) of the remote side has to fit the largest
+/// datagram, otherwise the datagram is cut off and its session ends.
 ///
 /// When a next listener closes the channel, a `close_notify` alert is sent to every remote address before it. A
 /// `close_notify` alert from a remote address fires a [`SecurityInactiveEvent`](crate::events::SecurityInactiveEvent), and the end of a session without it
@@ -217,6 +221,12 @@ impl ListenerAdapter<Message, Message> for SecurityHandler {
         channel: &mut DatagramChannel<Message, Message>,
         message: Message,
     ) -> io::Result<()> {
+        if message.data().len() > self.manager.max_message_length {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "message is too long to be sent",
+            ));
+        }
         let address = message.address();
         let mut controller = SessionController::lock(&self.controller);
         let Some(session) = controller.sessions.get_mut(&address) else {
@@ -254,6 +264,7 @@ mod tests {
     use crate::events::{SecurityInactiveEvent, SecurityReadyEvent};
     use bytes::BytesMut;
     use libudp::events::GenericEvent;
+    use libudp::requests::sockactions::SocketAction;
     use libudp::{DefaultSocketManagerBuilder, SocketManager};
     use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair};
     use rustls::RootCertStore;
@@ -289,7 +300,10 @@ mod tests {
         ) -> io::Result<()> {
             if let (false, Some(address)) = (self.payload.is_empty(), channel.remote_address()) {
                 let message = Message::new(BytesMut::from(&self.payload[..]), address);
-                channel.send_message(message).await?;
+                let callback = self.callback.clone();
+                channel.send_message(message).queue(drop, move |error| {
+                    callback.send(format!("fail {:?}", error.kind())).ok();
+                })?;
             }
             Ok(())
         }
@@ -401,6 +415,7 @@ mod tests {
     fn socket_connect_manager(
         config: Config,
         issuer: &CertifiedIssuer<'static, KeyPair>,
+        security: DefaultSecurityManagerBuilder,
         address: SocketAddr,
         payload: Vec<u8>,
         callback: Sender<String>,
@@ -411,9 +426,7 @@ mod tests {
         let verifier = WebPkiServerVerifier::builder_with_provider(roots(issuer), provider)
             .build()
             .unwrap();
-        let security = DefaultSecurityManagerBuilder::new()
-            .set_issuer_manager(verifier)
-            .build();
+        let security = security.set_issuer_manager(verifier).build();
         DefaultSocketManagerBuilder::new()
             .set_local_address("127.0.0.1:0".parse().unwrap())
             .set_remote_address(address)
@@ -448,7 +461,14 @@ mod tests {
         let (_server, address) = socket_accept_manager(&issuer, security, sender);
         let (sender, client_events) = mpsc::channel();
         let payload = b"ping".to_vec();
-        let _client = socket_connect_manager(Config::default(), &issuer, address, payload, sender);
+        let _client = socket_connect_manager(
+            Config::default(),
+            &issuer,
+            DefaultSecurityManagerBuilder::new(),
+            address,
+            payload,
+            sender,
+        );
 
         assert_eq!(
             client_events.recv_timeout(TIMEOUT).unwrap(),
@@ -475,7 +495,14 @@ mod tests {
         let (_server, address) = socket_accept_manager(&issuer, security, sender);
         let payload = (0..1100).map(|index| (index % 251) as u8).collect();
         let (sender, client_events) = mpsc::channel();
-        let _client = socket_connect_manager(Config::default(), &issuer, address, payload, sender);
+        let _client = socket_connect_manager(
+            Config::default(),
+            &issuer,
+            DefaultSecurityManagerBuilder::new(),
+            address,
+            payload,
+            sender,
+        );
 
         assert!(
             client_events
@@ -492,7 +519,14 @@ mod tests {
         let address = socket.local_addr().unwrap();
         let (sender, client_events) = mpsc::channel();
         let config = handshake_config();
-        let _client = socket_connect_manager(config, &issuer(), address, Vec::new(), sender);
+        let _client = socket_connect_manager(
+            config,
+            &issuer(),
+            DefaultSecurityManagerBuilder::new(),
+            address,
+            Vec::new(),
+            sender,
+        );
 
         assert_eq!(
             client_events.recv_timeout(TIMEOUT).unwrap(),
@@ -507,8 +541,14 @@ mod tests {
         let security = DefaultSecurityManagerBuilder::new().set_session_limit(1);
         let (_server, address) = socket_accept_manager(&issuer, security, sender);
         let (sender, first_events) = mpsc::channel();
-        let _first =
-            socket_connect_manager(Config::default(), &issuer, address, Vec::new(), sender);
+        let _first = socket_connect_manager(
+            Config::default(),
+            &issuer,
+            DefaultSecurityManagerBuilder::new(),
+            address,
+            Vec::new(),
+            sender,
+        );
         assert!(
             first_events
                 .recv_timeout(TIMEOUT)
@@ -518,7 +558,14 @@ mod tests {
 
         let (sender, second_events) = mpsc::channel();
         let config = handshake_config();
-        let _second = socket_connect_manager(config, &issuer, address, Vec::new(), sender);
+        let _second = socket_connect_manager(
+            config,
+            &issuer,
+            DefaultSecurityManagerBuilder::new(),
+            address,
+            Vec::new(),
+            sender,
+        );
 
         assert_eq!(
             second_events.recv_timeout(TIMEOUT).unwrap(),
@@ -540,7 +587,14 @@ mod tests {
         let (_server, address) = socket_accept_manager(&issuer(), security, sender);
         let (sender, client_events) = mpsc::channel();
         let config = Config::default();
-        let _client = socket_connect_manager(config, &issuer(), address, Vec::new(), sender);
+        let _client = socket_connect_manager(
+            config,
+            &issuer(),
+            DefaultSecurityManagerBuilder::new(),
+            address,
+            Vec::new(),
+            sender,
+        );
 
         assert_eq!(
             client_events.recv_timeout(TIMEOUT).unwrap(),
@@ -557,7 +611,14 @@ mod tests {
         let (_server, address) = socket_accept_manager(&issuer, security, sender);
         let (sender, _client_events) = mpsc::channel();
         let config = Config::default();
-        let _client = socket_connect_manager(config, &issuer, address, Vec::new(), sender);
+        let _client = socket_connect_manager(
+            config,
+            &issuer,
+            DefaultSecurityManagerBuilder::new(),
+            address,
+            Vec::new(),
+            sender,
+        );
 
         assert_eq!(
             server_events.recv_timeout(TIMEOUT).unwrap(),
@@ -574,11 +635,55 @@ mod tests {
         let (_server, address) = socket_accept_manager(&issuer, security, sender);
         let (sender, _client_events) = mpsc::channel();
         let config = Config::default();
-        let _client = socket_connect_manager(config, &issuer, address, Vec::new(), sender);
+        let _client = socket_connect_manager(
+            config,
+            &issuer,
+            DefaultSecurityManagerBuilder::new(),
+            address,
+            Vec::new(),
+            sender,
+        );
 
         assert_eq!(
             server_events.recv_timeout(TIMEOUT).unwrap(),
             "invalid InvalidData"
+        );
+    }
+
+    #[test]
+    fn too_long() {
+        let issuer = issuer();
+        let (sender, server_events) = mpsc::channel();
+        let security = DefaultSecurityManagerBuilder::new();
+        let (_server, address) = socket_accept_manager(&issuer, security, sender);
+        let payload = vec![0; 101];
+        let (sender, client_events) = mpsc::channel();
+        let security = DefaultSecurityManagerBuilder::new().set_max_message_length(100);
+        let _client = socket_connect_manager(
+            Config::default(),
+            &issuer,
+            security,
+            address,
+            payload,
+            sender,
+        );
+
+        assert_eq!(
+            client_events.recv_timeout(TIMEOUT).unwrap(),
+            "ready DTLS1_3"
+        );
+        assert_eq!(
+            client_events.recv_timeout(TIMEOUT).unwrap(),
+            "fail InvalidInput"
+        );
+        assert_eq!(
+            server_events.recv_timeout(TIMEOUT).unwrap(),
+            "ready DTLS1_3"
+        );
+        assert!(
+            server_events
+                .recv_timeout(Duration::from_millis(500))
+                .is_err()
         );
     }
 }

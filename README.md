@@ -146,6 +146,7 @@ of dimpl as well:
 The handler itself has a few settings, which you collect in a `SecurityManager` with `DefaultSecurityManagerBuilder`:
 
 - `set_session_limit` to drop the messages of new addresses once a server has too many sessions
+- `set_max_message_length` to fail the messages that would not fit into the buffer of the remote side
 - `set_issuer_manager` to verify the certificate of the server with your own roots, instead of the roots of the
   operating system
 - `set_accept_issuer_manager` to verify the certificates of the clients, for instance with `WebPkiClientVerifier`
@@ -157,7 +158,10 @@ There are a few limits to keep in mind:
 
 - Only the certificate of the remote side is verified, without the rest of its chain, so it has to be signed by one of
   the roots directly
-- Every message your listeners send is a single record, so it has to fit into a single datagram
+- Every message your listeners send is a single record, so it has to fit into a single datagram, and a message longer
+  than `max_message_length`, 16 KiB by default, fails with `InvalidInput`
+- The `buffer_size` of the `SocketManager` of the remote side has to fit the largest datagram, otherwise the datagram
+  is cut off and its session ends, so lower `max_message_length` to fit it
 - A certificate that is not trusted ends the handshake without an alert, so the remote side waits for its timeout
 
 ## libudp
