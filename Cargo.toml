@@ -18,3 +18,6 @@ bytes = "1.12.2"
 dimpl = { version = "0.9.0", default-features = false, features = ["aws-lc-rs"] }
 libudp = "0.8.1"
 log = { version = "0.4.35", features = ["kv"] }
+
+[dev-dependencies]
+rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs"] }
