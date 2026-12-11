@@ -23,6 +23,7 @@ use std::sync::Arc;
 #[derive(Clone, Debug)]
 pub struct SecurityManager {
     pub(crate) session_limit: usize,
+    pub(crate) max_message_length: usize,
     pub(crate) issuer_manager: Option<Arc<dyn ServerCertVerifier>>,
     pub(crate) accept_issuer_manager: Option<Arc<dyn ClientCertVerifier>>,
 }
@@ -31,6 +32,11 @@ impl SecurityManager {
     /// The maximum number of sessions of a channel, one for each remote address. `0` means no limit.
     pub fn session_limit(&self) -> usize {
         self.session_limit
+    }
+
+    /// The maximum length of a message the next listeners can send, in bytes.
+    pub fn max_message_length(&self) -> usize {
+        self.max_message_length
     }
 
     /// The verifier of the server certificate on a connected socket, or `None` if the roots of the operating system

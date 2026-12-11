@@ -19,6 +19,8 @@ use rustls::client::danger::ServerCertVerifier;
 use rustls::server::danger::ClientCertVerifier;
 use std::sync::Arc;
 
+const MAX_MESSAGE_LENGTH: usize = 1 << 14;
+
 /// Used to create a new [`SecurityManager`] instance, which is shared by the
 /// [`SecurityHandler`](crate::handle::SecurityHandler) of every channel.
 ///
@@ -48,6 +50,7 @@ impl DefaultSecurityManagerBuilder {
         Self {
             manager: SecurityManager {
                 session_limit: 1024,
+                max_message_length: MAX_MESSAGE_LENGTH,
                 issuer_manager: None,
                 accept_issuer_manager: None,
             },
@@ -86,6 +89,25 @@ impl DefaultSecurityManagerBuilder {
         self
     }
 
+    /// Sets the maximum length of a message the next listeners can send, in bytes. A longer message fails with
+    /// [`InvalidInput`](std::io::ErrorKind::InvalidInput). Set it to fit the
+    /// [`buffer_size`](libudp::DefaultSocketManagerBuilder::set_buffer_size) of the remote side, so its datagrams are not
+    /// cut off.
+    ///
+    /// Default: `16384`, the largest record DTLS allows
+    ///
+    /// # Panics
+    ///
+    /// If the length is more than `16384`.
+    pub fn set_max_message_length(mut self, length: usize) -> Self {
+        assert!(
+            length <= MAX_MESSAGE_LENGTH,
+            "length must be at most {MAX_MESSAGE_LENGTH}"
+        );
+        self.manager.max_message_length = length;
+        self
+    }
+
     /// Builds a new [`SecurityManager`] instance with the settings of this builder.
     pub fn build(&self) -> Arc<SecurityManager> {
         Arc::new(self.manager.clone())
@@ -100,12 +122,21 @@ mod tests {
     fn build() {
         let manager = DefaultSecurityManagerBuilder::new().build();
         assert_eq!(manager.session_limit(), 1024);
+        assert_eq!(manager.max_message_length(), 1 << 14);
         assert!(manager.issuer_manager().is_none());
         assert!(manager.accept_issuer_manager().is_none());
 
         let manager = DefaultSecurityManagerBuilder::new()
             .set_session_limit(0)
+            .set_max_message_length(100)
             .build();
         assert_eq!(manager.session_limit(), 0);
+        assert_eq!(manager.max_message_length(), 100);
+    }
+
+    #[test]
+    #[should_panic(expected = "length must be at most 16384")]
+    fn max_message_length() {
+        DefaultSecurityManagerBuilder::new().set_max_message_length((1 << 14) + 1);
     }
 }
