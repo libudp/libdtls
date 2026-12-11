@@ -15,25 +15,22 @@
  */
 
 use crate::SecurityManager;
-use crate::events::{
-    SecurityInactiveEvent, SecurityInvalidEvent, SecurityReadyEvent, SecurityShutdownEvent,
-};
-use bytes::BytesMut;
-use dimpl::{Config, Dtls, DtlsCertificate, Output};
+use crate::entities::Session;
+use crate::events::{SecurityInvalidEvent, SecurityShutdownEvent};
+use crate::managers::IssuerManager;
+use crate::utils::SessionController;
+use dimpl::{Config, Dtls, DtlsCertificate};
 use libudp::Message;
 use libudp::entities::channel::middleman::DatagramChannel;
 use libudp::hooks::{EventListener, ListenerAdapter};
-use libudp::utils::concurrent::enqueue;
 use rustls::client::danger::ServerCertVerifier;
 use rustls::crypto::aws_lc_rs;
-use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-use rustls::server::danger::ClientCertVerifier;
+use rustls::pki_types::ServerName;
 use rustls_platform_verifier::Verifier;
-use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::mem;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 /// Handler that encrypts a channel with DTLS 1.2 or 1.3, with one session for each remote address.
@@ -42,16 +39,16 @@ use std::time::Instant;
 /// before the listeners of the application, so it sits next to the socket and every channel gets its own sessions.
 /// A connected socket is the client: it starts the handshake with its
 /// [`remote_address`](DatagramChannel::remote_address), and the next listeners get
-/// [`on_ready`](ListenerAdapter::on_ready) once the handshake is complete, with a [`SecurityReadyEvent`] right before
-/// it. A socket that is not connected is the server: the next listeners get [`on_ready`](ListenerAdapter::on_ready)
-/// right away, every new remote address starts a session, and a [`SecurityReadyEvent`] tells when its handshake is
+/// [`on_ready`](ListenerAdapter::on_ready) once the handshake is complete, with a
+/// [`SecurityReadyEvent`](crate::events::SecurityReadyEvent) right before it. A socket that is not connected is the server: the next listeners get [`on_ready`](ListenerAdapter::on_ready)
+/// right away, every new remote address starts a session, and a [`SecurityReadyEvent`](crate::events::SecurityReadyEvent) tells when its handshake is
 /// complete. If a handshake fails they get a [`SecurityInvalidEvent`] instead.
 ///
 /// The next listeners read and write plaintext messages, each one a single record. Messages written to a remote
 /// address before its handshake is complete are kept and sent after it.
 ///
 /// When a next listener closes the channel, a `close_notify` alert is sent to every remote address before it. A
-/// `close_notify` alert from a remote address fires a [`SecurityInactiveEvent`], and the end of a session without it
+/// `close_notify` alert from a remote address fires a [`SecurityInactiveEvent`](crate::events::SecurityInactiveEvent), and the end of a session without it
 /// fires a [`SecurityShutdownEvent`], unless this side closed the channel first. On a connected socket both close the
 /// channel.
 ///
@@ -67,30 +64,8 @@ pub struct SecurityHandler {
     certificate: DtlsCertificate,
     manager: Arc<SecurityManager>,
     endpoint: Option<ServerName<'static>>,
-    mapping: Arc<Mutex<Mapping>>,
+    controller: Arc<Mutex<SessionController>>,
     closed: bool,
-}
-
-#[derive(Debug, Default)]
-struct Mapping {
-    sessions: HashMap<SocketAddr, Session>,
-    timeout: Option<Instant>,
-}
-
-#[derive(Debug)]
-struct Session {
-    engine: Dtls,
-    issuer_manager: Option<IssuerManager>,
-    verified: bool,
-    ready: bool,
-    queue: VecDeque<BytesMut>,
-    timeout: Instant,
-}
-
-#[derive(Debug)]
-enum IssuerManager {
-    Connect(Arc<dyn ServerCertVerifier>, ServerName<'static>),
-    Accept(Arc<dyn ClientCertVerifier>),
 }
 
 impl SecurityHandler {
@@ -106,7 +81,7 @@ impl SecurityHandler {
             certificate,
             manager,
             endpoint: None,
-            mapping: Arc::default(),
+            controller: Arc::default(),
             closed: false,
         }
     }
@@ -129,33 +104,36 @@ impl SecurityHandler {
         channel: &mut DatagramChannel<Message, Message>,
         address: SocketAddr,
     ) -> io::Result<()> {
+        let manager = match self.issuer_manager(address) {
+            Ok(manager) => manager,
+            Err(error) => {
+                let error = io::Error::new(io::ErrorKind::InvalidData, error);
+                channel.on_generic_event(Box::new(SecurityInvalidEvent::new(address, error)));
+                channel.close();
+                return Ok(());
+            }
+        };
         let mut engine = self.engine();
         engine.set_active(true);
+        let mut controller = SessionController::lock(&self.controller);
+        let session = Session::new(engine, Some(manager));
+        controller.sessions.insert(address, session);
+        let timeout = controller.execute(channel, address, |_| Ok(()));
+        drop(controller);
+        SessionController::schedule(&self.controller, &self.config, channel, timeout);
+        Ok(())
+    }
+
+    fn issuer_manager(&self, address: SocketAddr) -> Result<IssuerManager, rustls::Error> {
+        let manager: Arc<dyn ServerCertVerifier> = match &self.manager.issuer_manager {
+            Some(manager) => Arc::clone(manager),
+            None => Arc::new(Verifier::new(Arc::new(aws_lc_rs::default_provider()))?),
+        };
         let endpoint = self
             .endpoint
             .clone()
             .unwrap_or_else(|| ServerName::from(address.ip()));
-        let manager = match &self.manager.issuer_manager {
-            Some(manager) => Ok(Arc::clone(manager)),
-            None => Verifier::new(Arc::new(aws_lc_rs::default_provider()))
-                .map(|verifier| Arc::new(verifier) as Arc<dyn ServerCertVerifier>),
-        };
-        let (manager, result) = match manager {
-            Ok(manager) => (
-                Some(IssuerManager::Connect(manager, endpoint)),
-                engine.handle_timeout(Instant::now()).map_err(invalid),
-            ),
-            Err(error) => (None, Err(io::Error::new(io::ErrorKind::InvalidData, error))),
-        };
-        let timeout = {
-            let mut mapping = lock(&self.mapping);
-            mapping
-                .sessions
-                .insert(address, Session::new(engine, manager));
-            mapping.execute(channel, address, result)
-        };
-        schedule(&self.mapping, &self.config, channel, timeout);
-        Ok(())
+        Ok(IssuerManager::Connect(manager, endpoint))
     }
 
     fn engine(&self) -> Dtls {
@@ -164,84 +142,6 @@ impl SecurityHandler {
             self.certificate.clone(),
             Instant::now(),
         )
-    }
-}
-
-impl Mapping {
-    fn unwrap(
-        &mut self,
-        channel: &mut DatagramChannel<Message, Message>,
-        message: Message,
-    ) -> Option<Instant> {
-        let address = message.address();
-        let engine = &mut self.sessions.get_mut(&address)?.engine;
-        let result = engine
-            .handle_timeout(Instant::now())
-            .and_then(|()| engine.handle_packet(message.data()))
-            .map_err(invalid);
-        self.execute(channel, address, result)
-    }
-
-    fn execute(
-        &mut self,
-        channel: &mut DatagramChannel<Message, Message>,
-        address: SocketAddr,
-        result: io::Result<()>,
-    ) -> Option<Instant> {
-        let session = self.sessions.get_mut(&address)?;
-        match result.and_then(|()| flush(session, channel, address)) {
-            Ok(false) => return Some(session.timeout),
-            Ok(true) => {
-                channel.on_generic_event(Box::new(SecurityInactiveEvent::new(address)));
-            }
-            Err(error) if session.ready => {
-                let event = SecurityShutdownEvent::new(address, error);
-                channel.on_generic_event(Box::new(event));
-            }
-            Err(error) => {
-                let event = SecurityInvalidEvent::new(address, error);
-                channel.on_generic_event(Box::new(event));
-            }
-        }
-        self.sessions.remove(&address);
-        if channel.remote_address().is_some() {
-            channel.close();
-        }
-        None
-    }
-}
-
-impl Session {
-    fn new(engine: Dtls, issuer_manager: Option<IssuerManager>) -> Self {
-        Self {
-            engine,
-            issuer_manager,
-            verified: false,
-            ready: false,
-            queue: VecDeque::new(),
-            timeout: Instant::now(),
-        }
-    }
-}
-
-impl IssuerManager {
-    fn verify(&self, certificate: &[u8]) -> io::Result<()> {
-        let certificate = CertificateDer::from(certificate);
-        let now = UnixTime::now();
-        let result = match self {
-            Self::Connect(manager, endpoint) => manager
-                .verify_server_cert(&certificate, &[], endpoint, &[], now)
-                .map(drop),
-            Self::Accept(manager) => manager.verify_client_cert(&certificate, &[], now).map(drop),
-        };
-        result.map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
-    }
-
-    fn is_mandatory(&self) -> bool {
-        match self {
-            Self::Connect(..) => true,
-            Self::Accept(manager) => manager.client_auth_mandatory(),
-        }
     }
 }
 
@@ -266,23 +166,25 @@ impl ListenerAdapter<Message, Message> for SecurityHandler {
         channel: &mut DatagramChannel<Message, Message>,
         message: Message,
     ) -> io::Result<()> {
-        let timeout = {
-            let mut mapping = lock(&self.mapping);
-            if !mapping.sessions.contains_key(&message.address()) {
-                let limit = self.manager.session_limit;
-                if self.closed
-                    || channel.remote_address().is_some()
-                    || (limit != 0 && mapping.sessions.len() >= limit)
-                {
-                    return Ok(());
-                }
-                let manager = self.manager.accept_issuer_manager.clone();
-                let session = Session::new(self.engine(), manager.map(IssuerManager::Accept));
-                mapping.sessions.insert(message.address(), session);
+        let address = message.address();
+        let mut controller = SessionController::lock(&self.controller);
+        if !controller.sessions.contains_key(&address) {
+            let limit = self.manager.session_limit;
+            if self.closed
+                || channel.remote_address().is_some()
+                || (limit != 0 && controller.sessions.len() >= limit)
+            {
+                return Ok(());
             }
-            mapping.unwrap(channel, message)
-        };
-        schedule(&self.mapping, &self.config, channel, timeout);
+            let manager = self.manager.accept_issuer_manager.clone();
+            let session = Session::new(self.engine(), manager.map(IssuerManager::Accept));
+            controller.sessions.insert(address, session);
+        }
+        let timeout = controller.execute(channel, address, |engine| {
+            engine.handle_packet(message.data())
+        });
+        drop(controller);
+        SessionController::schedule(&self.controller, &self.config, channel, timeout);
         Ok(())
     }
 
@@ -290,7 +192,7 @@ impl ListenerAdapter<Message, Message> for SecurityHandler {
         &mut self,
         channel: &mut DatagramChannel<Message, Message>,
     ) -> io::Result<()> {
-        let sessions = mem::take(&mut lock(&self.mapping).sessions);
+        let sessions = mem::take(&mut SessionController::lock(&self.controller).sessions);
         for (address, session) in sessions {
             if !session.ready {
                 let error = io::Error::new(
@@ -316,186 +218,32 @@ impl ListenerAdapter<Message, Message> for SecurityHandler {
         message: Message,
     ) -> io::Result<()> {
         let address = message.address();
-        let timeout = {
-            let mut mapping = lock(&self.mapping);
-            let Some(session) = mapping.sessions.get_mut(&address) else {
-                return Err(io::ErrorKind::NotConnected.into());
-            };
-            if !session.ready {
-                session.queue.push_back(message.into_data());
-                return Ok(());
-            }
-            let engine = &mut session.engine;
-            let result = engine
-                .handle_timeout(Instant::now())
-                .and_then(|()| engine.send_application_data(message.data()))
-                .map(drop)
-                .map_err(invalid);
-            mapping.execute(channel, address, result)
+        let mut controller = SessionController::lock(&self.controller);
+        let Some(session) = controller.sessions.get_mut(&address) else {
+            return Err(io::ErrorKind::NotConnected.into());
         };
-        schedule(&self.mapping, &self.config, channel, timeout);
+        if !session.ready {
+            session.queue.push_back(message.into_data());
+            return Ok(());
+        }
+        let timeout = controller.execute(channel, address, |engine| {
+            engine.send_application_data(message.data()).map(drop)
+        });
+        drop(controller);
+        SessionController::schedule(&self.controller, &self.config, channel, timeout);
         Ok(())
     }
 
     async fn close(&mut self, channel: &mut DatagramChannel<Message, Message>) -> io::Result<()> {
         self.closed = true;
-        {
-            let mut mapping = lock(&self.mapping);
-            let addresses: Vec<SocketAddr> = mapping.sessions.keys().copied().collect();
-            for address in addresses {
-                if let Some(session) = mapping.sessions.get_mut(&address) {
-                    let engine = &mut session.engine;
-                    let result = engine
-                        .handle_timeout(Instant::now())
-                        .and_then(|()| engine.close())
-                        .map_err(invalid);
-                    mapping.execute(channel, address, result);
-                }
-            }
+        let mut controller = SessionController::lock(&self.controller);
+        let addresses: Vec<SocketAddr> = controller.sessions.keys().copied().collect();
+        for address in addresses {
+            controller.execute(channel, address, Dtls::close);
         }
+        drop(controller);
         channel.close();
         Ok(())
-    }
-}
-
-fn flush(
-    session: &mut Session,
-    channel: &mut DatagramChannel<Message, Message>,
-    address: SocketAddr,
-) -> io::Result<bool> {
-    let mut buffer = vec![0; usize::from(u16::MAX)];
-    let mut written = false;
-    let mut closed = false;
-    session.timeout = loop {
-        match session.engine.poll_output(&mut buffer) {
-            Output::Packet(packet) => {
-                channel
-                    .write(Message::new(BytesMut::from(packet), address))
-                    .ok();
-                written = true;
-            }
-            Output::BufferTooSmall { needed } => buffer.resize(needed, 0),
-            Output::Timeout(timeout) => break timeout,
-            Output::PeerCert(certificate) => {
-                if let Some(manager) = &session.issuer_manager {
-                    manager.verify(certificate)?;
-                    session.verified = true;
-                }
-            }
-            Output::Connected => set_handshake_success(session, channel, address)?,
-            Output::ApplicationData(data) => {
-                channel.on_message_received(Message::new(BytesMut::from(data), address));
-            }
-            Output::CloseNotify => closed = true,
-            _ => {}
-        }
-    };
-    if written {
-        channel.flush();
-    }
-    Ok(closed)
-}
-
-fn set_handshake_success(
-    session: &mut Session,
-    channel: &mut DatagramChannel<Message, Message>,
-    address: SocketAddr,
-) -> io::Result<()> {
-    if session.ready {
-        return Ok(());
-    }
-    if !session.verified
-        && session
-            .issuer_manager
-            .as_ref()
-            .is_some_and(IssuerManager::is_mandatory)
-    {
-        let error = rustls::Error::NoCertificatesPresented;
-        return Err(io::Error::new(io::ErrorKind::InvalidData, error));
-    }
-    session.ready = true;
-    let protocol = session
-        .engine
-        .protocol_version()
-        .expect("protocol is negotiated by the handshake");
-    channel.on_generic_event(Box::new(SecurityReadyEvent::new(address, protocol)));
-    if channel.remote_address().is_some() {
-        channel.on_ready();
-    }
-    for data in mem::take(&mut session.queue) {
-        session
-            .engine
-            .send_application_data(&data)
-            .map_err(invalid)?;
-    }
-    Ok(())
-}
-
-fn schedule(
-    mapping: &Arc<Mutex<Mapping>>,
-    config: &Arc<Config>,
-    channel: &DatagramChannel<Message, Message>,
-    timeout: Option<Instant>,
-) {
-    let Some(timeout) = timeout else {
-        return;
-    };
-    let delay = timeout.saturating_duration_since(Instant::now());
-    {
-        let mut mapping = lock(mapping);
-        if delay > config.handshake_timeout() || mapping.timeout.is_some_and(|next| next <= timeout)
-        {
-            return;
-        }
-        mapping.timeout = Some(timeout);
-    }
-    let Ok(delay) = channel
-        .socket_manager()
-        .socket_pool()
-        .provide()
-        .delay(delay)
-    else {
-        lock(mapping).timeout = None;
-        return;
-    };
-    let (mapping, config, mut channel) = (Arc::clone(mapping), Arc::clone(config), channel.clone());
-    let task = async move {
-        delay.await;
-        let next = {
-            let mut guard = lock(&mapping);
-            if guard.timeout != Some(timeout) {
-                return;
-            }
-            guard.timeout = None;
-            let now = Instant::now();
-            let addresses: Vec<SocketAddr> = guard
-                .sessions
-                .iter()
-                .filter(|(_, session)| session.timeout <= now)
-                .map(|(address, _)| *address)
-                .collect();
-            for address in addresses {
-                if let Some(session) = guard.sessions.get_mut(&address) {
-                    let result = session.engine.handle_timeout(now).map_err(invalid);
-                    guard.execute(&mut channel, address, result);
-                }
-            }
-            guard.sessions.values().map(|session| session.timeout).min()
-        };
-        schedule(&mapping, &config, &channel, next);
-        channel.thread_channel().flush().ok();
-    };
-    enqueue(task).ok();
-}
-
-fn lock(mapping: &Mutex<Mapping>) -> MutexGuard<'_, Mapping> {
-    mapping.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-fn invalid(error: dimpl::Error) -> io::Error {
-    match error {
-        dimpl::Error::Timeout(_) => io::Error::new(io::ErrorKind::TimedOut, error),
-        _ => io::Error::new(io::ErrorKind::InvalidData, error),
     }
 }
 
@@ -503,12 +251,15 @@ fn invalid(error: dimpl::Error) -> io::Error {
 mod tests {
     use super::*;
     use crate::DefaultSecurityManagerBuilder;
+    use crate::events::{SecurityInactiveEvent, SecurityReadyEvent};
+    use bytes::BytesMut;
     use libudp::events::GenericEvent;
     use libudp::{DefaultSocketManagerBuilder, SocketManager};
     use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair};
     use rustls::RootCertStore;
     use rustls::client::WebPkiServerVerifier;
     use rustls::server::WebPkiClientVerifier;
+    use rustls::server::danger::ClientCertVerifier;
     use std::net::UdpSocket;
     use std::sync::mpsc::{self, Sender};
     use std::time::Duration;
