@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Documentation
+    url: https://libudp.github.io/libdtls/
+    about: The documentation is the perfect place to retrieve information about various methods within libdtls.
+  - name: Releases
+    url: https://github.com/libudp/libdtls/releases
+    about: You can find the latest releases here on GitHub.
