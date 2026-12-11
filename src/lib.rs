@@ -17,11 +17,14 @@
 //! A series of tools for libudp to assist in DTLS layer.
 
 mod default_security_manager_builder;
+mod entities;
 /// The events that the handler fires to the next listeners of the channel.
 pub mod events;
 /// The handler that encrypts a channel.
 pub mod handle;
+mod managers;
 mod security_manager;
+mod utils;
 
 pub use default_security_manager_builder::DefaultSecurityManagerBuilder;
 pub use security_manager::SecurityManager;
