@@ -385,9 +385,9 @@ checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
 name = "libudp"
-version = "0.7.1"
+version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "24c8ed17ff182b1940ea556f591117f91db1b4c4ce8dca95ceed1732628bdf14"
+checksum = "ed60156c6f92d0a1b432330a8f797fa8dcc09236e3ed31276c9957a73f2a6e3e"
 dependencies = [
  "bytes",
  "futures-core",
@@ -395,6 +395,7 @@ dependencies = [
  "io-uring",
  "libc",
  "log",
+ "reusable-box-future",
  "rustc-hash",
  "rustix",
  "socket2",
@@ -553,6 +554,12 @@ checksum = "ed2bf2547551a7053d6fdfafda3f938979645c44812fbfcda098faae3f1a362d"
 dependencies = [
  "bitflags",
 ]
+
+[[package]]
+name = "reusable-box-future"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1e0e61cd21fbddd85fbd9367b775660a01d388c08a61c6d2824af480b0309bb9"
 
 [[package]]
 name = "rustc-hash"
