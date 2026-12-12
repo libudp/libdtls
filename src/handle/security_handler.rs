@@ -80,12 +80,14 @@ impl SecurityHandler {
         certificate: DtlsCertificate,
         manager: Arc<SecurityManager>,
     ) -> Self {
+        let mut controller = SessionController::default();
+        controller.afk_timeout = manager.afk_timeout;
         Self {
             config,
             certificate,
             manager,
             endpoint: None,
-            controller: Arc::default(),
+            controller: Arc::new(Mutex::new(controller)),
             closed: false,
         }
     }
@@ -170,16 +172,26 @@ impl ListenerAdapter<Message, Message> for SecurityHandler {
         let address = message.address();
         let mut controller = SessionController::lock(&self.controller);
         if !controller.sessions.contains_key(&address) {
-            let limit = self.manager.session_limit;
-            if self.closed
-                || channel.remote_address().is_some()
-                || (limit != 0 && controller.sessions.len() >= limit)
-            {
+            if self.closed || channel.remote_address().is_some() {
                 return Ok(());
+            }
+            let limit = self.manager.session_limit;
+            if limit != 0 && controller.sessions.len() >= limit {
+                let Some(pending) = controller.pending() else {
+                    return Ok(());
+                };
+                let error = io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    "session limit has been reached",
+                );
+                controller.remove(channel, pending, Err(error));
             }
             let manager = self.manager.accept_issuer_manager.clone();
             let session = Connection::accept(self.engine(), manager);
             controller.sessions.insert(address, session);
+        }
+        if let Some(session) = controller.sessions.get_mut(&address) {
+            session.heartbeat_start_time = Instant::now();
         }
         let timeout = controller.execute(channel, address, |engine| {
             engine
@@ -588,6 +600,84 @@ mod tests {
                 .starts_with("ready")
         );
         assert!(server_events.try_recv().is_err());
+    }
+
+    #[test]
+    fn session_limit_pending() {
+        let issuer = issuer();
+        let (sender, server_events) = mpsc::channel();
+        let security = DefaultSecurityManagerBuilder::new().set_session_limit(1);
+        let (_server, address) = socket_accept_manager(&issuer, security, sender);
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket.set_read_timeout(Some(TIMEOUT)).unwrap();
+        let (sender, _pending_events) = mpsc::channel();
+        let _pending = socket_connect_manager(
+            Config::default(),
+            &issuer,
+            DefaultSecurityManagerBuilder::new(),
+            socket.local_addr().unwrap(),
+            Vec::new(),
+            sender,
+        );
+        let mut buffer = [0; 4096];
+        let (length, _) = socket.recv_from(&mut buffer).unwrap();
+        socket.send_to(&buffer[..length], address).unwrap();
+        socket.recv_from(&mut buffer).unwrap();
+
+        let (sender, client_events) = mpsc::channel();
+        let _client = socket_connect_manager(
+            Config::default(),
+            &issuer,
+            DefaultSecurityManagerBuilder::new(),
+            address,
+            Vec::new(),
+            sender,
+        );
+
+        assert_eq!(
+            server_events.recv_timeout(TIMEOUT).unwrap(),
+            "invalid ConnectionAborted"
+        );
+        assert_eq!(
+            server_events.recv_timeout(TIMEOUT).unwrap(),
+            "ready DTLS1_3"
+        );
+        assert_eq!(
+            client_events.recv_timeout(TIMEOUT).unwrap(),
+            "ready DTLS1_3"
+        );
+    }
+
+    #[test]
+    fn afk_timeout() {
+        let issuer = issuer();
+        let (sender, server_events) = mpsc::channel();
+        let security =
+            DefaultSecurityManagerBuilder::new().set_afk_timeout(Duration::from_millis(300));
+        let (_server, address) = socket_accept_manager(&issuer, security, sender);
+        let (sender, client_events) = mpsc::channel();
+        let _client = socket_connect_manager(
+            Config::default(),
+            &issuer,
+            DefaultSecurityManagerBuilder::new(),
+            address,
+            Vec::new(),
+            sender,
+        );
+
+        assert_eq!(
+            server_events.recv_timeout(TIMEOUT).unwrap(),
+            "ready DTLS1_3"
+        );
+        assert_eq!(
+            server_events.recv_timeout(TIMEOUT).unwrap(),
+            "shutdown TimedOut"
+        );
+        assert_eq!(
+            client_events.recv_timeout(TIMEOUT).unwrap(),
+            "ready DTLS1_3"
+        );
+        assert_eq!(client_events.recv_timeout(TIMEOUT).unwrap(), "inactive");
     }
 
     #[test]

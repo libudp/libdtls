@@ -18,6 +18,7 @@ use crate::SecurityManager;
 use rustls::client::danger::ServerCertVerifier;
 use rustls::server::danger::ClientCertVerifier;
 use std::sync::Arc;
+use std::time::Duration;
 
 const MAX_MESSAGE_LENGTH: usize = 1 << 14;
 
@@ -51,6 +52,7 @@ impl DefaultSecurityManagerBuilder {
             manager: SecurityManager {
                 session_limit: 1024,
                 max_message_length: MAX_MESSAGE_LENGTH,
+                afk_timeout: None,
                 issuer_manager: None,
                 accept_issuer_manager: None,
             },
@@ -80,8 +82,10 @@ impl DefaultSecurityManagerBuilder {
         self
     }
 
-    /// Sets the maximum number of sessions of a channel, one for each remote address. Once the limit is reached, the
-    /// messages of new addresses are dropped without a reply. `0` means no limit.
+    /// Sets the maximum number of sessions of a channel, one for each remote address. Once the limit is reached, a new
+    /// address replaces a session whose handshake is not complete, which fires a
+    /// [`SecurityInvalidEvent`](crate::events::SecurityInvalidEvent). If every handshake is complete, the messages of
+    /// new addresses are dropped without a reply. `0` means no limit.
     ///
     /// Default: `1024`
     pub fn set_session_limit(mut self, limit: usize) -> Self {
@@ -108,6 +112,18 @@ impl DefaultSecurityManagerBuilder {
         self
     }
 
+    /// Sets the AFK timeout of every session.
+    ///
+    /// A session whose handshake is complete and that receives nothing for this long sends a `close_notify` alert
+    /// and ends with a [`SecurityShutdownEvent`](crate::events::SecurityShutdownEvent) of
+    /// [`TimedOut`](std::io::ErrorKind::TimedOut).
+    ///
+    /// Default: `None` (disabled)
+    pub fn set_afk_timeout(mut self, afk_timeout: Duration) -> Self {
+        self.manager.afk_timeout = Some(afk_timeout);
+        self
+    }
+
     /// Builds a new [`SecurityManager`] instance with the settings of this builder.
     pub fn build(&self) -> Arc<SecurityManager> {
         Arc::new(self.manager.clone())
@@ -123,15 +139,18 @@ mod tests {
         let manager = DefaultSecurityManagerBuilder::new().build();
         assert_eq!(manager.session_limit(), 1024);
         assert_eq!(manager.max_message_length(), 1 << 14);
+        assert!(manager.afk_timeout().is_none());
         assert!(manager.issuer_manager().is_none());
         assert!(manager.accept_issuer_manager().is_none());
 
         let manager = DefaultSecurityManagerBuilder::new()
             .set_session_limit(0)
             .set_max_message_length(100)
+            .set_afk_timeout(Duration::from_secs(5))
             .build();
         assert_eq!(manager.session_limit(), 0);
         assert_eq!(manager.max_message_length(), 100);
+        assert_eq!(manager.afk_timeout(), Some(Duration::from_secs(5)));
     }
 
     #[test]
