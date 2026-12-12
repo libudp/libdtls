@@ -26,7 +26,7 @@ use std::net::SocketAddr;
 
 /// Handler that accepts DTLS and plaintext datagrams on the same socket.
 ///
-/// A remote address without a session starts one with a datagram that begins a DTLS handshake, which goes to the
+/// A remote address without a session starts one with a datagram that starts a DTLS handshake, which goes to the
 /// specified [`SecurityHandler`]. Every other datagram of it goes to the next listeners unchanged, as plaintext. Once a
 /// remote address has a session, only its DTLS records go to the handler, and its plaintext datagrams are dropped, so
 /// nobody can send plaintext in the name of a verified remote address.
@@ -35,7 +35,7 @@ use std::net::SocketAddr;
 /// sent plaintext are sent in plaintext. Every other message fails with [`NotConnected`](io::ErrorKind::NotConnected),
 /// also after the session of its remote address has ended, so nothing meant for a session is sent in plaintext. The
 /// remote addresses that sent plaintext are kept up to the [`session_limit`](crate::SecurityManager::session_limit);
-/// beyond it, a random one is forgotten.
+/// beyond it, an arbitrary one is removed.
 ///
 /// A message does not tell whether it was encrypted: the next listeners know it from the
 /// [`SecurityReadyEvent`](crate::events::SecurityReadyEvent) of its remote address. On a connected socket everything

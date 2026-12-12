@@ -36,13 +36,14 @@ use std::time::Instant;
 /// Handler that encrypts a channel with DTLS 1.2 or 1.3, with one session for each remote address.
 ///
 /// Add it with [`add_event_listener_provider`](libudp::DefaultSocketManagerBuilder::add_event_listener_provider)
-/// before the listeners of the application, so it sits next to the socket and every channel gets its own sessions.
+/// before the listeners of the application, so it is next to the socket and every channel gets its own sessions.
 /// A connected socket is the client: it starts the handshake with its
 /// [`remote_address`](DatagramChannel::remote_address), and the next listeners get
 /// [`on_ready`](ListenerAdapter::on_ready) once the handshake is complete, with a
-/// [`SecurityReadyEvent`](crate::events::SecurityReadyEvent) right before it. A socket that is not connected is the server: the next listeners get [`on_ready`](ListenerAdapter::on_ready)
-/// right away, every new remote address starts a session, and a [`SecurityReadyEvent`](crate::events::SecurityReadyEvent) tells when its handshake is
-/// complete. If a handshake fails they get a [`SecurityInvalidEvent`] instead.
+/// [`SecurityReadyEvent`](crate::events::SecurityReadyEvent) right before it. A socket that is not connected is the
+/// server: the next listeners get [`on_ready`](ListenerAdapter::on_ready) immediately, every new remote address starts
+/// a session, and a [`SecurityReadyEvent`](crate::events::SecurityReadyEvent) tells when its handshake is complete. If
+/// a handshake fails they get a [`SecurityInvalidEvent`] instead.
 ///
 /// The next listeners read and write plaintext messages, each one a single record. Messages written to a remote
 /// address before its handshake is complete are kept and sent after it. A message longer than the
@@ -53,8 +54,8 @@ use std::time::Instant;
 /// datagram, otherwise the datagram is cut off and its session ends.
 ///
 /// When a next listener closes the channel, a `close_notify` alert is sent to every remote address before it. A
-/// `close_notify` alert from a remote address fires a [`SecurityInactiveEvent`](crate::events::SecurityInactiveEvent), and the end of a session without it
-/// fires a [`SecurityShutdownEvent`], unless this side closed the channel first. On a connected socket both close the
+/// `close_notify` alert from a remote address fires a [`SecurityInactiveEvent`](crate::events::SecurityInactiveEvent),
+/// and the end of a session without it fires a [`SecurityShutdownEvent`], unless this side closed the channel first. On a connected socket both close the
 /// channel. A [`SecurityDisconnectEvent`] sent by a next listener closes the session of one remote address the same
 /// way, and keeps the others.
 ///
@@ -91,7 +92,7 @@ impl SecurityHandler {
     /// [`with_psk_server`](dimpl::ConfigBuilder::with_psk_server), with the settings of the specified
     /// [`SecurityManager`].
     ///
-    /// The sessions use DTLS 1.2, the only version the engine supports with a pre-shared key. The key authenticates
+    /// The sessions use DTLS 1.2, the only version the engine supports with a pre-shared key. The key verifies
     /// both sides, so the [`issuer_manager`](SecurityManager::issuer_manager), the
     /// [`accept_issuer_manager`](SecurityManager::accept_issuer_manager) and the
     /// [`endpoint`](SecurityHandler::set_endpoint) are not used.

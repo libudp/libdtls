@@ -59,8 +59,9 @@ impl DefaultSecurityManagerBuilder {
         }
     }
 
-    /// Sets the verifier of the server certificate on a connected socket, which checks it against the endpoint of the
-    /// [`SecurityHandler`](crate::handle::SecurityHandler). A server that sends no certificate fails the handshake.
+    /// Sets the issuer manager that verifies the certificate of the server on a connected socket, against the endpoint
+    /// of the [`SecurityHandler`](crate::handle::SecurityHandler). A server that sends no certificate fails the
+    /// handshake.
     ///
     /// Default: the roots of the operating system, with
     /// [`Verifier`](rustls_platform_verifier::Verifier)
@@ -69,11 +70,11 @@ impl DefaultSecurityManagerBuilder {
         self
     }
 
-    /// Sets the verifier of the client certificates on a socket that is not connected. A client that sends no
-    /// certificate fails the handshake, unless the verifier allows it with
+    /// Sets the issuer manager that verifies the certificates of the clients on a socket that is not connected. A
+    /// client that sends no certificate fails the handshake, unless the issuer manager allows it with
     /// [`client_auth_mandatory`](ClientCertVerifier::client_auth_mandatory).
     ///
-    /// Without a verifier the client certificates are not verified, even when the engine configuration requires them
+    /// Without an issuer manager the client certificates are not verified, even when the engine configuration requires them
     /// with [`require_client_certificate`](dimpl::Config::require_client_certificate).
     ///
     /// Default: `None`
