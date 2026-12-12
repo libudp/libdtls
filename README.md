@@ -161,6 +161,10 @@ The handler itself has a few settings, which you collect in a `SecurityManager` 
 The name the certificate of the server is verified against is set on the handler with `set_endpoint`. Without it, the
 IP address of the server is used.
 
+To use a pre-shared key instead of certificates, set it in the configuration with `with_psk_client` or
+`with_psk_server` and create the handler with `SecurityHandler::create`. The sessions use DTLS 1.2, the only version
+dimpl supports with a pre-shared key.
+
 To accept DTLS and plaintext datagrams on the same server socket, wrap the handler in a `SecurityLookupHandler`. A
 remote address starts a session with a DTLS handshake, and everything else it sends goes to your listeners as
 plaintext. A remote address with a session never gets or sends plaintext: its plaintext datagrams are dropped, and
