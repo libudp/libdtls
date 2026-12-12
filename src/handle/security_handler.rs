@@ -338,7 +338,7 @@ pub(crate) mod tests {
     use crate::DefaultSecurityManagerBuilder;
     use crate::events::{SecurityInactiveEvent, SecurityReadyEvent};
     use bytes::BytesMut;
-    use dimpl::PskResolver;
+    use dimpl::{PskResolver, SrtpProfile};
     use libudp::entities::channel::concrete::ThreadChannel;
     use libudp::events::GenericEvent;
     use libudp::requests::sockactions::SocketAction;
@@ -890,6 +890,89 @@ pub(crate) mod tests {
     fn create() {
         let security = DefaultSecurityManagerBuilder::new().build();
         SecurityHandler::create(Arc::new(Config::default()), security);
+    }
+
+    struct SecretHandler(Sender<(Vec<u8>, Option<SrtpProfile>)>);
+
+    impl EventListener<Message, Message> for SecretHandler {
+        async fn on_generic_event(
+            &mut self,
+            _channel: &mut DatagramChannel<Message, Message>,
+            mut event: Box<dyn GenericEvent>,
+        ) -> io::Result<()> {
+            if let Some(event) = event.downcast_mut::<SecurityReadyEvent>() {
+                let data = event.secret_data().unwrap_or_default().to_vec();
+                self.0.send((data, event.srtp_profile())).ok();
+            }
+            Ok(())
+        }
+    }
+
+    impl ListenerAdapter<Message, Message> for SecretHandler {
+        async fn on_message_received(
+            &mut self,
+            _channel: &mut DatagramChannel<Message, Message>,
+            _message: Message,
+        ) -> io::Result<()> {
+            Ok(())
+        }
+
+        async fn write(
+            &mut self,
+            channel: &mut DatagramChannel<Message, Message>,
+            message: Message,
+        ) -> io::Result<()> {
+            channel.write(message)
+        }
+    }
+
+    fn socket_secret_manager(
+        issuer: &CertifiedIssuer<'static, KeyPair>,
+        address: Option<SocketAddr>,
+        callback: Sender<(Vec<u8>, Option<SrtpProfile>)>,
+    ) -> SocketManager {
+        let config = Arc::new(Config::default());
+        let certificate = certificate(issuer);
+        let mut security = DefaultSecurityManagerBuilder::new();
+        let mut builder =
+            DefaultSocketManagerBuilder::new().set_local_address("127.0.0.1:0".parse().unwrap());
+        if let Some(address) = address {
+            let provider = Arc::new(aws_lc_rs::default_provider());
+            let verifier = WebPkiServerVerifier::builder_with_provider(roots(issuer), provider)
+                .build()
+                .unwrap();
+            security = security.set_issuer_manager(verifier);
+            builder = builder.set_remote_address(address);
+        }
+        let security = security.build();
+        builder
+            .add_event_listener_provider(move || {
+                SecurityHandler::new(
+                    Arc::clone(&config),
+                    certificate.clone(),
+                    Arc::clone(&security),
+                )
+                .set_endpoint(ServerName::try_from("localhost").unwrap())
+            })
+            .add_event_listener_provider(move || SecretHandler(callback.clone()))
+            .build()
+            .unwrap()
+    }
+
+    #[test]
+    fn secret_data() {
+        let issuer = issuer();
+        let (sender, server_events) = mpsc::channel();
+        let server = socket_secret_manager(&issuer, None, sender);
+        let (sender, client_events) = mpsc::channel();
+        let _client = socket_secret_manager(&issuer, Some(server.local_address()), sender);
+
+        let (client_data, client_profile) = client_events.recv_timeout(TIMEOUT).unwrap();
+        let (server_data, server_profile) = server_events.recv_timeout(TIMEOUT).unwrap();
+        assert_eq!(client_data.len(), 88);
+        assert_eq!(client_data, server_data);
+        assert_eq!(client_profile, Some(SrtpProfile::AEAD_AES_256_GCM));
+        assert_eq!(server_profile, client_profile);
     }
 
     #[derive(Clone, Copy)]
