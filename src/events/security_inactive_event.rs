@@ -17,8 +17,9 @@
 use libudp::events::GenericEvent;
 use std::net::SocketAddr;
 
-/// Indicates that a remote address closed the session cleanly with a `close_notify` alert. The session is removed, and
-/// on a connected socket the channel is closed after this event.
+/// Indicates that a session was closed cleanly with a `close_notify` alert, from the remote address or after a
+/// [`SecurityDisconnectEvent`](crate::events::SecurityDisconnectEvent). The session is removed, and on a connected
+/// socket the channel is closed after this event.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SecurityInactiveEvent {
     address: SocketAddr,
