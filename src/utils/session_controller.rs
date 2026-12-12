@@ -29,6 +29,7 @@ use std::time::Instant;
 #[derive(Debug, Default)]
 pub(crate) struct SessionController {
     pub(crate) sessions: HashMap<SocketAddr, Connection>,
+    buffer: Vec<u8>,
     timeout: Option<Instant>,
 }
 
@@ -52,7 +53,7 @@ impl SessionController {
             .handle_timeout(Instant::now())
             .and_then(|()| action(engine))
             .map_err(invalid)
-            .and_then(|()| session.process(channel, address));
+            .and_then(|()| session.process(channel, address, &mut self.buffer));
         if let Ok(false) = result {
             return Some(session.timeout);
         }
