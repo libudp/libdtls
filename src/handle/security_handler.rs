@@ -68,9 +68,9 @@ use std::time::Instant;
 pub struct SecurityHandler {
     config: Arc<Config>,
     certificate: DtlsCertificate,
-    manager: Arc<SecurityManager>,
+    pub(crate) manager: Arc<SecurityManager>,
     endpoint: Option<ServerName<'static>>,
-    controller: Arc<Mutex<SessionController>>,
+    pub(crate) controller: Arc<Mutex<SessionController>>,
     closed: bool,
 }
 
@@ -298,7 +298,7 @@ impl ListenerAdapter<Message, Message> for SecurityHandler {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::DefaultSecurityManagerBuilder;
     use crate::events::{SecurityInactiveEvent, SecurityReadyEvent};
@@ -316,7 +316,7 @@ mod tests {
     use std::sync::mpsc::{self, Sender};
     use std::time::Duration;
 
-    const TIMEOUT: Duration = Duration::from_secs(5);
+    pub(crate) const TIMEOUT: Duration = Duration::from_secs(5);
 
     struct TestHandler {
         callback: Sender<String>,
@@ -393,13 +393,13 @@ mod tests {
         }
     }
 
-    fn issuer() -> CertifiedIssuer<'static, KeyPair> {
+    pub(crate) fn issuer() -> CertifiedIssuer<'static, KeyPair> {
         let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
         params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         CertifiedIssuer::self_signed(params, KeyPair::generate().unwrap()).unwrap()
     }
 
-    fn certificate(issuer: &CertifiedIssuer<'static, KeyPair>) -> DtlsCertificate {
+    pub(crate) fn certificate(issuer: &CertifiedIssuer<'static, KeyPair>) -> DtlsCertificate {
         let key = KeyPair::generate().unwrap();
         let certificate = CertificateParams::new(vec!["localhost".to_owned()])
             .unwrap()
@@ -453,7 +453,7 @@ mod tests {
         (manager, address)
     }
 
-    fn socket_connect_manager(
+    pub(crate) fn socket_connect_manager(
         config: Config,
         issuer: &CertifiedIssuer<'static, KeyPair>,
         security: DefaultSecurityManagerBuilder,
