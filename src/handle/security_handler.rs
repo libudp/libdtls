@@ -891,6 +891,105 @@ pub(crate) mod tests {
         SecurityHandler::create(Arc::new(Config::default()), security);
     }
 
+    #[derive(Clone, Copy)]
+    enum Fault {
+        Loss,
+        Duplicate,
+        Reorder,
+    }
+
+    fn socket_proxy(server: SocketAddr, fault: Fault) -> SocketAddr {
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        let address = socket.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let mut client = None;
+            let mut held: Option<(Vec<u8>, SocketAddr)> = None;
+            let mut count = 0;
+            let mut buffer = [0; 4096];
+            let deadline = Instant::now() + TIMEOUT;
+            while Instant::now() < deadline {
+                let Ok((length, from)) = socket.recv_from(&mut buffer) else {
+                    if let Some((data, to)) = held.take() {
+                        socket.send_to(&data, to).ok();
+                    }
+                    continue;
+                };
+                if from != server {
+                    client = Some(from);
+                }
+                let to = if from == server {
+                    client.unwrap()
+                } else {
+                    server
+                };
+                let data = &buffer[..length];
+                count += 1;
+                match fault {
+                    Fault::Loss if count == 1 || count == 4 => {}
+                    Fault::Duplicate => {
+                        socket.send_to(data, to).ok();
+                        socket.send_to(data, to).ok();
+                    }
+                    Fault::Reorder => match held.take() {
+                        Some((previous, previous_to)) => {
+                            socket.send_to(data, to).ok();
+                            socket.send_to(&previous, previous_to).ok();
+                        }
+                        None => held = Some((data.to_vec(), to)),
+                    },
+                    _ => {
+                        socket.send_to(data, to).ok();
+                    }
+                }
+            }
+        });
+        address
+    }
+
+    fn echo_fault(fault: Fault) {
+        let issuer = issuer();
+        let (sender, server_events) = mpsc::channel();
+        let security = DefaultSecurityManagerBuilder::new();
+        let (_server, address) = socket_accept_manager(&issuer, security, sender);
+        let (sender, client_events) = mpsc::channel();
+        let _client = socket_connect_manager(
+            Config::default(),
+            &issuer,
+            DefaultSecurityManagerBuilder::new(),
+            socket_proxy(address, fault),
+            b"ping".to_vec(),
+            sender,
+        );
+
+        assert_eq!(
+            client_events.recv_timeout(TIMEOUT).unwrap(),
+            "ready DTLS1_3"
+        );
+        assert_eq!(client_events.recv_timeout(TIMEOUT).unwrap(), "echo");
+        assert_eq!(
+            server_events.recv_timeout(TIMEOUT).unwrap(),
+            "ready DTLS1_3"
+        );
+    }
+
+    #[test]
+    fn loss() {
+        echo_fault(Fault::Loss);
+    }
+
+    #[test]
+    fn duplicate() {
+        echo_fault(Fault::Duplicate);
+    }
+
+    #[test]
+    fn reorder() {
+        echo_fault(Fault::Reorder);
+    }
+
     #[test]
     fn unknown_issuer() {
         let (sender, _server_events) = mpsc::channel();
