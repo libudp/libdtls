@@ -23,6 +23,7 @@ use libudp::Message;
 use libudp::entities::channel::middleman::DatagramChannel;
 use libudp::events::GenericEvent;
 use libudp::hooks::{EventListener, ListenerAdapter};
+use libudp::utils::concurrent::CompletableFuture;
 use rustls::client::danger::ServerCertVerifier;
 use rustls::crypto::aws_lc_rs;
 use rustls::pki_types::ServerName;
@@ -223,38 +224,76 @@ impl ListenerAdapter<Message, Message> for SecurityHandler {
         message: Message,
     ) -> io::Result<()> {
         let address = message.address();
-        let mut controller = SessionController::lock(&self.controller);
-        if !controller.sessions.contains_key(&address) {
-            if self.closed || channel.remote_address().is_some() {
+        let session = {
+            let mut controller = SessionController::lock(&self.controller);
+            if controller.callbacks.contains(&address) {
                 return Ok(());
             }
-            let limit = self.manager.session_limit;
-            if limit != 0 && controller.sessions.len() >= limit {
-                let Some(pending) = controller.pending() else {
+            if !controller.sessions.contains_key(&address) {
+                if self.closed || channel.remote_address().is_some() {
                     return Ok(());
-                };
-                let error = io::Error::new(
-                    io::ErrorKind::ConnectionAborted,
-                    "session limit has been reached",
-                );
-                controller.remove(channel, pending, Err(error));
+                }
+                let limit = self.manager.session_limit;
+                if limit != 0 && controller.sessions.len() + controller.callbacks.len() >= limit {
+                    let Some(pending) = controller.pending() else {
+                        return Ok(());
+                    };
+                    let error = io::Error::new(
+                        io::ErrorKind::ConnectionAborted,
+                        "session limit has been reached",
+                    );
+                    controller.remove(channel, pending, Err(error));
+                }
+                let manager = self.manager.accept_issuer_manager.clone();
+                let manager = self.certificate.as_ref().and(manager);
+                let session = Connection::accept(self.engine(), manager);
+                controller.sessions.insert(address, session);
             }
-            let manager = self.manager.accept_issuer_manager.clone();
-            let manager = self.certificate.as_ref().and(manager);
-            let session = Connection::accept(self.engine(), manager);
-            controller.sessions.insert(address, session);
-        }
-        if let Some(session) = controller.sessions.get_mut(&address) {
+            let Some(session) = controller.sessions.get_mut(&address) else {
+                return Ok(());
+            };
             session.heartbeat_start_time = Instant::now();
-        }
-        let timeout = controller.execute(channel, address, |engine| {
-            engine
-                .handle_packet(message.data())
-                .or_else(|error| match error {
-                    dimpl::Error::ReceiveQueueFull => Ok(()),
-                    error => Err(error),
-                })
+            if self.manager.callback_pool.is_none() || session.ready {
+                let timeout = controller.execute(channel, address, |engine| {
+                    handle_packet(engine, message.data())
+                });
+                drop(controller);
+                SessionController::schedule(&self.controller, &self.config, channel, timeout);
+                return Ok(());
+            }
+            controller.callbacks.insert(address);
+            controller.sessions.remove(&address)
+        };
+        let (Some(pool), Some(mut session)) = (&self.manager.callback_pool, session) else {
+            return Ok(());
+        };
+        let future = CompletableFuture::new();
+        let completer = future.clone();
+        let task = pool.provide().execute(move || {
+            let result = session
+                .engine
+                .handle_timeout(Instant::now())
+                .and_then(|()| handle_packet(&mut session.engine, message.data()));
+            completer.complete((session, result));
         });
+        if let Err(error) = task {
+            SessionController::lock(&self.controller)
+                .callbacks
+                .remove(&address);
+            channel.on_generic_event(Box::new(SecurityInvalidEvent::new(address, error)));
+            if channel.remote_address().is_some() {
+                channel.close();
+            }
+            return Ok(());
+        }
+        let returned = future.await;
+        let mut controller = SessionController::lock(&self.controller);
+        if !controller.callbacks.remove(&address) || self.closed {
+            return Ok(());
+        }
+        let (session, result) = returned?;
+        controller.sessions.insert(address, session);
+        let timeout = controller.execute(channel, address, |_| result);
         drop(controller);
         SessionController::schedule(&self.controller, &self.config, channel, timeout);
         Ok(())
@@ -264,9 +303,16 @@ impl ListenerAdapter<Message, Message> for SecurityHandler {
         &mut self,
         channel: &mut DatagramChannel<Message, Message>,
     ) -> io::Result<()> {
-        let sessions = mem::take(&mut SessionController::lock(&self.controller).sessions);
-        for (address, session) in sessions {
-            if !session.ready {
+        let mut controller = SessionController::lock(&self.controller);
+        let sessions = mem::take(&mut controller.sessions);
+        let callbacks = mem::take(&mut controller.callbacks);
+        drop(controller);
+        let callbacks = callbacks.into_iter().map(|address| (address, false));
+        let sessions = sessions
+            .into_iter()
+            .map(|(address, session)| (address, session.ready));
+        for (address, ready) in sessions.chain(callbacks) {
+            if !ready {
                 let error = io::Error::new(
                     io::ErrorKind::UnexpectedEof,
                     "disconnected during handshake",
@@ -297,6 +343,9 @@ impl ListenerAdapter<Message, Message> for SecurityHandler {
         }
         let address = message.address();
         let mut controller = SessionController::lock(&self.controller);
+        if controller.callbacks.contains(&address) {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
         let Some(session) = controller.sessions.get_mut(&address) else {
             return Err(io::ErrorKind::NotConnected.into());
         };
@@ -332,16 +381,28 @@ impl ListenerAdapter<Message, Message> for SecurityHandler {
     }
 }
 
+fn handle_packet(engine: &mut Dtls, packet: &[u8]) -> Result<(), dimpl::Error> {
+    engine.handle_packet(packet).or_else(|error| match error {
+        dimpl::Error::ReceiveQueueFull => Ok(()),
+        error => Err(error),
+    })
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
     use crate::DefaultSecurityManagerBuilder;
     use crate::events::{SecurityInactiveEvent, SecurityReadyEvent};
     use bytes::BytesMut;
+    use dimpl::CryptoError;
+    use dimpl::crypto::{
+        Buf, CryptoProvider, HashAlgorithm, KeyProvider, SignatureAlgorithm, SigningKey,
+    };
     use dimpl::{PskResolver, SrtpProfile};
     use libudp::entities::channel::concrete::ThreadChannel;
     use libudp::events::GenericEvent;
     use libudp::requests::sockactions::SocketAction;
+    use libudp::utils::concurrent::ScheduledThreadPoolExecutor;
     use libudp::{DefaultSocketManagerBuilder, SocketManager};
     use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair};
     use rustls::RootCertStore;
@@ -350,6 +411,7 @@ pub(crate) mod tests {
     use rustls::server::danger::ClientCertVerifier;
     use std::net::UdpSocket;
     use std::sync::mpsc::{self, Sender};
+    use std::thread::{self, ThreadId};
     use std::time::Duration;
 
     pub(crate) const TIMEOUT: Duration = Duration::from_secs(5);
@@ -973,6 +1035,113 @@ pub(crate) mod tests {
         assert_eq!(client_data, server_data);
         assert_eq!(client_profile, Some(SrtpProfile::AEAD_AES_256_GCM));
         assert_eq!(server_profile, client_profile);
+    }
+
+    static SIGNER_THREADS: Mutex<Vec<ThreadId>> = Mutex::new(Vec::new());
+
+    #[derive(Debug)]
+    struct SlowKeyProvider;
+
+    impl KeyProvider for SlowKeyProvider {
+        fn load_private_key(&self, key_der: &[u8]) -> Result<Box<dyn SigningKey>, CryptoError> {
+            let key = dimpl::crypto::aws_lc_rs::default_provider()
+                .key_provider
+                .load_private_key(key_der)?;
+            Ok(Box::new(SlowSigningKey(key)))
+        }
+    }
+
+    #[derive(Debug)]
+    struct SlowSigningKey(Box<dyn SigningKey>);
+
+    impl SigningKey for SlowSigningKey {
+        fn sign(
+            &mut self,
+            data: &[u8],
+            hash_alg: HashAlgorithm,
+            out: &mut Buf,
+        ) -> Result<(), CryptoError> {
+            SIGNER_THREADS.lock().unwrap().push(thread::current().id());
+            self.0.sign(data, hash_alg, out)
+        }
+
+        fn algorithm(&self) -> SignatureAlgorithm {
+            self.0.algorithm()
+        }
+
+        fn hash_algorithm(&self) -> HashAlgorithm {
+            self.0.hash_algorithm()
+        }
+
+        fn supported_hash_algorithms(&self) -> &[HashAlgorithm] {
+            self.0.supported_hash_algorithms()
+        }
+    }
+
+    #[test]
+    fn callback_pool() {
+        static KEY_PROVIDER: SlowKeyProvider = SlowKeyProvider;
+        let provider = CryptoProvider {
+            key_provider: &KEY_PROVIDER,
+            ..dimpl::crypto::aws_lc_rs::default_provider()
+        };
+        let config = Config::builder()
+            .with_crypto_provider(provider)
+            .build()
+            .unwrap();
+        let config = Arc::new(config);
+        let issuer = issuer();
+        let certificate = certificate(&issuer);
+
+        let pool = ScheduledThreadPoolExecutor::new(1, 64).unwrap();
+        let (sender, pool_threads) = mpsc::channel();
+        pool.provide()
+            .execute(move || {
+                sender.send(thread::current().id()).ok();
+            })
+            .unwrap();
+        let security = DefaultSecurityManagerBuilder::new()
+            .set_callback_pool(pool)
+            .build();
+        let (sender, server_events) = mpsc::channel();
+        let server = DefaultSocketManagerBuilder::new()
+            .set_local_address("127.0.0.1:0".parse().unwrap())
+            .add_event_listener_provider(move || {
+                SecurityHandler::new(
+                    Arc::clone(&config),
+                    certificate.clone(),
+                    Arc::clone(&security),
+                )
+            })
+            .add_event_listener_provider(move || TestHandler {
+                callback: sender.clone(),
+                payload: Vec::new(),
+            })
+            .build()
+            .unwrap();
+        let (sender, client_events) = mpsc::channel();
+        let _client = socket_connect_manager(
+            Config::default(),
+            &issuer,
+            DefaultSecurityManagerBuilder::new(),
+            server.local_address(),
+            b"ping".to_vec(),
+            sender,
+        );
+
+        assert_eq!(
+            client_events.recv_timeout(TIMEOUT).unwrap(),
+            "ready DTLS1_3"
+        );
+        assert_eq!(client_events.recv_timeout(TIMEOUT).unwrap(), "echo");
+        assert_eq!(
+            server_events.recv_timeout(TIMEOUT).unwrap(),
+            "ready DTLS1_3"
+        );
+        let pool_thread = pool_threads.recv_timeout(TIMEOUT).unwrap();
+        let signer_threads = SIGNER_THREADS.lock().unwrap();
+        assert!(!signer_threads.is_empty());
+        assert!(signer_threads.iter().all(|thread| *thread == pool_thread));
     }
 
     #[derive(Clone, Copy)]

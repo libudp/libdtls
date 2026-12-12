@@ -14,20 +14,23 @@
  * limitations under the License.
  */
 
+use libudp::utils::concurrent::ScheduledThreadPoolExecutor;
 use rustls::client::danger::ServerCertVerifier;
 use rustls::server::danger::ClientCertVerifier;
+use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
 /// Settings of the [`SecurityHandler`](crate::handle::SecurityHandler) of every channel, created with
 /// [`DefaultSecurityManagerBuilder`](crate::DefaultSecurityManagerBuilder).
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct SecurityManager {
     pub(crate) session_limit: usize,
     pub(crate) max_message_length: usize,
     pub(crate) afk_timeout: Option<Duration>,
     pub(crate) issuer_manager: Option<Arc<dyn ServerCertVerifier>>,
     pub(crate) accept_issuer_manager: Option<Arc<dyn ClientCertVerifier>>,
+    pub(crate) callback_pool: Option<ScheduledThreadPoolExecutor>,
 }
 
 impl SecurityManager {
@@ -56,5 +59,25 @@ impl SecurityManager {
     /// they are not verified.
     pub fn accept_issuer_manager(&self) -> Option<&Arc<dyn ClientCertVerifier>> {
         self.accept_issuer_manager.as_ref()
+    }
+
+    /// The [`ScheduledThreadPoolExecutor`] that runs the steps of the handshake, or `None` if they run on the thread of
+    /// the channel.
+    pub fn callback_pool(&self) -> Option<&ScheduledThreadPoolExecutor> {
+        self.callback_pool.as_ref()
+    }
+}
+
+impl fmt::Debug for SecurityManager {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("SecurityManager")
+            .field("session_limit", &self.session_limit)
+            .field("max_message_length", &self.max_message_length)
+            .field("afk_timeout", &self.afk_timeout)
+            .field("issuer_manager", &self.issuer_manager)
+            .field("accept_issuer_manager", &self.accept_issuer_manager)
+            .field("callback_pool", &self.callback_pool.is_some())
+            .finish()
     }
 }

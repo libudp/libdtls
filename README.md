@@ -159,6 +159,8 @@ The handler itself has a few settings, which are configured using the `DefaultSe
   the operating system
 - `set_accept_issuer_manager` - Sets the issuer manager that verifies the certificates of the clients, for instance
   `WebPkiClientVerifier`
+- `set_callback_pool` - Sets the thread pool that runs the steps of the handshake which might block, like signing with
+  a key kept in a hardware security module
 
 The certificate of the server is verified against the name set with `set_endpoint` on the handler. You can also choose
 not to set it. In that case, the handler will use the IP address of the server.

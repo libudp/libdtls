@@ -15,6 +15,7 @@
  */
 
 use crate::SecurityManager;
+use libudp::utils::concurrent::ScheduledThreadPoolExecutor;
 use rustls::client::danger::ServerCertVerifier;
 use rustls::server::danger::ClientCertVerifier;
 use std::sync::Arc;
@@ -55,6 +56,7 @@ impl DefaultSecurityManagerBuilder {
                 afk_timeout: None,
                 issuer_manager: None,
                 accept_issuer_manager: None,
+                callback_pool: None,
             },
         }
     }
@@ -125,6 +127,19 @@ impl DefaultSecurityManagerBuilder {
         self
     }
 
+    /// Sets the [`ScheduledThreadPoolExecutor`] that runs the steps of the handshake which might block, like signing
+    /// with a key kept in a hardware security module or a key management service. Use a separate pool, not the
+    /// [`socket_pool`](libudp::SocketManager::socket_pool), so the channels of the socket are not blocked.
+    ///
+    /// Datagrams of a remote address that arrive while its step runs are dropped, and the remote side sends them
+    /// again. With a key in memory this only makes the handshake slower.
+    ///
+    /// Default: `None`, the handshake runs on the thread of the channel
+    pub fn set_callback_pool(mut self, pool: ScheduledThreadPoolExecutor) -> Self {
+        self.manager.callback_pool = Some(pool);
+        self
+    }
+
     /// Builds a new [`SecurityManager`] instance with the settings of this builder.
     pub fn build(&self) -> Arc<SecurityManager> {
         Arc::new(self.manager.clone())
@@ -143,6 +158,7 @@ mod tests {
         assert!(manager.afk_timeout().is_none());
         assert!(manager.issuer_manager().is_none());
         assert!(manager.accept_issuer_manager().is_none());
+        assert!(manager.callback_pool().is_none());
 
         let manager = DefaultSecurityManagerBuilder::new()
             .set_session_limit(0)

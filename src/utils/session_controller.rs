@@ -20,7 +20,7 @@ use dimpl::{Config, Dtls};
 use libudp::Message;
 use libudp::entities::channel::middleman::DatagramChannel;
 use libudp::utils::concurrent::{DelayedCompletableFuture, enqueue};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -29,6 +29,7 @@ use std::time::{Duration, Instant};
 #[derive(Debug, Default)]
 pub(crate) struct SessionController {
     pub(crate) sessions: HashMap<SocketAddr, Connection>,
+    pub(crate) callbacks: HashSet<SocketAddr>,
     pub(crate) afk_timeout: Option<Duration>,
     buffer: Vec<u8>,
     timeout: Option<Instant>,
