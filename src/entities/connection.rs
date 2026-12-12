@@ -31,7 +31,7 @@ use std::time::{Duration, Instant};
 #[derive(Debug)]
 pub(crate) struct Connection {
     pub(crate) engine: Dtls,
-    policy: Option<SecurityPolicy>,
+    mode: Option<SecurityMode>,
     verified: bool,
     pub(crate) ready: bool,
     pub(crate) queue: VecDeque<BytesMut>,
@@ -40,7 +40,7 @@ pub(crate) struct Connection {
 }
 
 #[derive(Debug)]
-enum SecurityPolicy {
+enum SecurityMode {
     Connect(Arc<dyn ServerCertVerifier>, ServerName<'static>),
     Accept(Arc<dyn ClientCertVerifier>),
 }
@@ -48,21 +48,21 @@ enum SecurityPolicy {
 impl Connection {
     pub(crate) fn connect(
         mut engine: Dtls,
-        policy: Option<(Arc<dyn ServerCertVerifier>, ServerName<'static>)>,
+        mode: Option<(Arc<dyn ServerCertVerifier>, ServerName<'static>)>,
     ) -> Self {
         engine.set_active(true);
-        let policy = policy.map(|(manager, endpoint)| SecurityPolicy::Connect(manager, endpoint));
-        Self::new(engine, policy)
+        let mode = mode.map(|(manager, endpoint)| SecurityMode::Connect(manager, endpoint));
+        Self::new(engine, mode)
     }
 
     pub(crate) fn accept(engine: Dtls, manager: Option<Arc<dyn ClientCertVerifier>>) -> Self {
-        Self::new(engine, manager.map(SecurityPolicy::Accept))
+        Self::new(engine, manager.map(SecurityMode::Accept))
     }
 
-    fn new(engine: Dtls, policy: Option<SecurityPolicy>) -> Self {
+    fn new(engine: Dtls, mode: Option<SecurityMode>) -> Self {
         Self {
             engine,
-            policy,
+            mode,
             verified: false,
             ready: false,
             queue: VecDeque::new(),
@@ -171,20 +171,20 @@ impl Connection {
     }
 
     fn verify(&mut self, certificate: &[u8]) -> io::Result<()> {
-        if let Some(policy) = &self.policy {
-            policy.verify(certificate)?;
+        if let Some(mode) = &self.mode {
+            mode.verify(certificate)?;
             self.verified = true;
         }
         Ok(())
     }
 
     fn is_verified(&self) -> bool {
-        let policy = self.policy.as_ref();
-        self.verified || !policy.is_some_and(SecurityPolicy::is_required)
+        let mode = self.mode.as_ref();
+        self.verified || !mode.is_some_and(SecurityMode::is_required)
     }
 }
 
-impl SecurityPolicy {
+impl SecurityMode {
     fn verify(&self, certificate: &[u8]) -> io::Result<()> {
         let certificate = CertificateDer::from(certificate);
         let now = UnixTime::now();

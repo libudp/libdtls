@@ -21,7 +21,7 @@ use rustls::server::danger::ClientCertVerifier;
 use std::sync::Arc;
 use std::time::Duration;
 
-const MAX_MESSAGE_LENGTH: usize = 1 << 14;
+const MAX_PLAINTEXT_LENGTH: usize = 1 << 14;
 
 /// Used to create a new [`SecurityManager`] instance, which is shared by the
 /// [`SecurityHandler`](crate::handle::SecurityHandler) of every channel.
@@ -52,7 +52,7 @@ impl DefaultSecurityManagerBuilder {
         Self {
             manager: SecurityManager {
                 session_limit: 1024,
-                max_message_length: MAX_MESSAGE_LENGTH,
+                max_message_length: MAX_PLAINTEXT_LENGTH,
                 afk_timeout: None,
                 issuer_manager: None,
                 accept_issuer_manager: None,
@@ -108,8 +108,8 @@ impl DefaultSecurityManagerBuilder {
     /// If the length is more than `16384`.
     pub fn set_max_message_length(mut self, length: usize) -> Self {
         assert!(
-            length <= MAX_MESSAGE_LENGTH,
-            "length must be at most {MAX_MESSAGE_LENGTH}"
+            length <= MAX_PLAINTEXT_LENGTH,
+            "length must be at most {MAX_PLAINTEXT_LENGTH}"
         );
         self.manager.max_message_length = length;
         self
