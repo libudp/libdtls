@@ -24,11 +24,12 @@ use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Default)]
 pub(crate) struct SessionController {
     pub(crate) sessions: HashMap<SocketAddr, Connection>,
+    pub(crate) afk_timeout: Option<Duration>,
     buffer: Vec<u8>,
     timeout: Option<Instant>,
 }
@@ -55,13 +56,20 @@ impl SessionController {
             .map_err(invalid)
             .and_then(|()| session.process(channel, address, &mut self.buffer));
         if let Ok(false) = result {
-            return Some(session.timeout);
+            return Some(session.deadline(self.afk_timeout));
         }
         self.remove(channel, address, result);
         None
     }
 
-    fn remove(
+    pub(crate) fn pending(&self) -> Option<SocketAddr> {
+        self.sessions
+            .iter()
+            .find(|(_, session)| !session.ready)
+            .map(|(address, _)| *address)
+    }
+
+    pub(crate) fn remove(
         &mut self,
         channel: &mut DatagramChannel<Message, Message>,
         address: SocketAddr,
@@ -95,7 +103,10 @@ impl SessionController {
         };
         let delay = timeout.saturating_duration_since(Instant::now());
         let mut state = Self::lock(controller);
-        if delay > config.handshake_timeout() || state.timeout.is_some_and(|next| next <= timeout) {
+        let limit = config
+            .handshake_timeout()
+            .max(state.afk_timeout.unwrap_or_default());
+        if delay > limit || state.timeout.is_some_and(|next| next <= timeout) {
             return;
         }
         let executor = channel.socket_manager().socket_pool().provide();
@@ -135,15 +146,23 @@ impl SessionController {
         }
         self.timeout = None;
         let now = Instant::now();
+        let afk_timeout = self.afk_timeout;
         let addresses: Vec<SocketAddr> = self
             .sessions
             .iter()
-            .filter(|(_, session)| session.timeout <= now)
+            .filter(|(_, session)| session.deadline(afk_timeout) <= now)
             .map(|(address, _)| *address)
             .collect();
         for address in addresses {
-            self.execute(channel, address, |_| Ok(()));
+            if self.sessions[&address].is_expired(afk_timeout, now) {
+                self.execute(channel, address, Dtls::close);
+                let error = io::Error::new(io::ErrorKind::TimedOut, "AFK timeout has been reached");
+                self.remove(channel, address, Err(error));
+            } else {
+                self.execute(channel, address, |_| Ok(()));
+            }
         }
-        self.sessions.values().map(|session| session.timeout).min()
+        let sessions = self.sessions.values();
+        sessions.map(|session| session.deadline(afk_timeout)).min()
     }
 }

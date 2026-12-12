@@ -145,8 +145,11 @@ of dimpl as well:
 
 The handler itself has a few settings, which you collect in a `SecurityManager` with `DefaultSecurityManagerBuilder`:
 
-- `set_session_limit` to drop the messages of new addresses once a server has too many sessions
+- `set_session_limit` to limit the sessions of a server; a new address replaces a session whose handshake is not
+  complete, or is dropped if every handshake is complete
 - `set_max_message_length` to fail the messages that would not fit into the buffer of the remote side
+- `set_afk_timeout` to end the sessions that receive nothing for too long, since a remote side can go away without a
+  `close_notify` alert
 - `set_issuer_manager` to verify the certificate of the server with your own roots, instead of the roots of the
   operating system
 - `set_accept_issuer_manager` to verify the certificates of the clients, for instance with `WebPkiClientVerifier`

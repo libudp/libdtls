@@ -26,7 +26,7 @@ use std::collections::VecDeque;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 #[derive(Debug)]
 pub(crate) struct Connection {
@@ -36,6 +36,7 @@ pub(crate) struct Connection {
     pub(crate) ready: bool,
     pub(crate) queue: VecDeque<BytesMut>,
     pub(crate) timeout: Instant,
+    pub(crate) heartbeat_start_time: Instant,
 }
 
 #[derive(Debug)]
@@ -66,7 +67,22 @@ impl Connection {
             ready: false,
             queue: VecDeque::new(),
             timeout: Instant::now(),
+            heartbeat_start_time: Instant::now(),
         }
+    }
+
+    pub(crate) fn deadline(&self, afk_timeout: Option<Duration>) -> Instant {
+        match afk_timeout {
+            Some(afk_timeout) if self.ready => {
+                self.timeout.min(self.heartbeat_start_time + afk_timeout)
+            }
+            _ => self.timeout,
+        }
+    }
+
+    pub(crate) fn is_expired(&self, afk_timeout: Option<Duration>, now: Instant) -> bool {
+        afk_timeout
+            .is_some_and(|afk_timeout| self.ready && self.heartbeat_start_time + afk_timeout <= now)
     }
 
     pub(crate) fn process(

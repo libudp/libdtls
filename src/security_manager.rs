@@ -17,6 +17,7 @@
 use rustls::client::danger::ServerCertVerifier;
 use rustls::server::danger::ClientCertVerifier;
 use std::sync::Arc;
+use std::time::Duration;
 
 /// Settings of the [`SecurityHandler`](crate::handle::SecurityHandler) of every channel, created with
 /// [`DefaultSecurityManagerBuilder`](crate::DefaultSecurityManagerBuilder).
@@ -24,6 +25,7 @@ use std::sync::Arc;
 pub struct SecurityManager {
     pub(crate) session_limit: usize,
     pub(crate) max_message_length: usize,
+    pub(crate) afk_timeout: Option<Duration>,
     pub(crate) issuer_manager: Option<Arc<dyn ServerCertVerifier>>,
     pub(crate) accept_issuer_manager: Option<Arc<dyn ClientCertVerifier>>,
 }
@@ -37,6 +39,11 @@ impl SecurityManager {
     /// The maximum length of a message the next listeners can send, in bytes.
     pub fn max_message_length(&self) -> usize {
         self.max_message_length
+    }
+
+    /// This value is the AFK timeout of every session, or `None` if disabled.
+    pub fn afk_timeout(&self) -> Option<Duration> {
+        self.afk_timeout
     }
 
     /// The verifier of the server certificate on a connected socket, or `None` if the roots of the operating system
