@@ -16,7 +16,7 @@
 
 use crate::events::SecurityReadyEvent;
 use bytes::BytesMut;
-use dimpl::{Dtls, Output};
+use dimpl::{Dtls, KeyingMaterial, Output, SrtpProfile};
 use libudp::Message;
 use libudp::entities::channel::middleman::DatagramChannel;
 use rustls::client::danger::ServerCertVerifier;
@@ -93,13 +93,24 @@ impl Connection {
     ) -> io::Result<bool> {
         let mut written = false;
         let mut closed = false;
+        let mut connected = false;
+        let mut secret_data = None;
         self.timeout = loop {
-            match self.engine.poll_output(buffer) {
+            let output = self.engine.poll_output(buffer);
+            if connected && !matches!(output, Output::KeyingMaterial(..)) {
+                connected = false;
+                self.set_handshake_success(channel, address, secret_data.take())?;
+            }
+            match output {
                 Output::Packet(packet) => written |= write(channel, address, packet),
                 Output::BufferTooSmall { needed } => buffer.resize(needed, 0),
                 Output::Timeout(timeout) if !self.ready || self.queue.is_empty() => break timeout,
                 Output::Timeout(_) => self.enqueue()?,
                 Output::CloseNotify => closed = true,
+                Output::Connected => connected = true,
+                Output::KeyingMaterial(data, profile) => {
+                    secret_data = Some((Arc::new(data), profile));
+                }
                 output => self.handle(channel, address, output)?,
             }
         };
@@ -117,7 +128,6 @@ impl Connection {
     ) -> io::Result<()> {
         match output {
             Output::PeerCert(certificate) => self.verify(certificate)?,
-            Output::Connected => self.set_handshake_success(channel, address)?,
             Output::ApplicationData(data) => {
                 channel.on_message_received(Message::new(BytesMut::from(data), address));
             }
@@ -130,6 +140,7 @@ impl Connection {
         &mut self,
         channel: &mut DatagramChannel<Message, Message>,
         address: SocketAddr,
+        secret_data: Option<(Arc<KeyingMaterial>, SrtpProfile)>,
     ) -> io::Result<()> {
         if self.ready {
             return Ok(());
@@ -144,7 +155,8 @@ impl Connection {
             .engine
             .protocol_version()
             .expect("protocol is negotiated by the handshake");
-        channel.on_generic_event(Box::new(SecurityReadyEvent::new(address, protocol)));
+        let event = SecurityReadyEvent::new(address, protocol, secret_data);
+        channel.on_generic_event(Box::new(event));
         if channel.remote_address().is_some() {
             channel.on_ready();
         }

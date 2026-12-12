@@ -102,7 +102,8 @@ the decrypted messages of every address on the same channel.
 The handler provides a number of different events to tell your listeners about the sessions. Each event provides the
 remote address of its session:
 
-- `SecurityReadyEvent` - Indicates that the handshake of a session is complete, with its protocol
+- `SecurityReadyEvent` - Indicates that the handshake of a session is complete, with its protocol and, if the remote
+  side offered SRTP, the secret data and the profile for SRTP
 - `SecurityInvalidEvent` - Indicates that the handshake failed, timed out or the certificate failed verification. On a
   connected socket the channel is closed right after
 - `SecurityInactiveEvent` - Indicates that a session was closed with a `close_notify` alert, by the remote side or by
