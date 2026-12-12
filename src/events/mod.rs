@@ -14,11 +14,13 @@
  * limitations under the License.
  */
 
+mod security_disconnect_event;
 mod security_inactive_event;
 mod security_invalid_event;
 mod security_ready_event;
 mod security_shutdown_event;
 
+pub use security_disconnect_event::SecurityDisconnectEvent;
 pub use security_inactive_event::SecurityInactiveEvent;
 pub use security_invalid_event::SecurityInvalidEvent;
 pub use security_ready_event::SecurityReadyEvent;

@@ -16,11 +16,12 @@
 
 use crate::SecurityManager;
 use crate::entities::Connection;
-use crate::events::{SecurityInvalidEvent, SecurityShutdownEvent};
+use crate::events::{SecurityDisconnectEvent, SecurityInvalidEvent, SecurityShutdownEvent};
 use crate::utils::SessionController;
 use dimpl::{Config, Dtls, DtlsCertificate};
 use libudp::Message;
 use libudp::entities::channel::middleman::DatagramChannel;
+use libudp::events::GenericEvent;
 use libudp::hooks::{EventListener, ListenerAdapter};
 use rustls::client::danger::ServerCertVerifier;
 use rustls::crypto::aws_lc_rs;
@@ -54,7 +55,8 @@ use std::time::Instant;
 /// When a next listener closes the channel, a `close_notify` alert is sent to every remote address before it. A
 /// `close_notify` alert from a remote address fires a [`SecurityInactiveEvent`](crate::events::SecurityInactiveEvent), and the end of a session without it
 /// fires a [`SecurityShutdownEvent`], unless this side closed the channel first. On a connected socket both close the
-/// channel.
+/// channel. A [`SecurityDisconnectEvent`] sent by a next listener closes the session of one remote address the same
+/// way, and keeps the others.
 ///
 /// The client verifies the certificate of the server with the
 /// [`issuer_manager`](SecurityManager::issuer_manager) against the [`endpoint`](SecurityHandler::set_endpoint), and
@@ -148,7 +150,24 @@ impl SecurityHandler {
     }
 }
 
-impl EventListener<Message, Message> for SecurityHandler {}
+impl EventListener<Message, Message> for SecurityHandler {
+    async fn handle_event(
+        &mut self,
+        channel: &mut DatagramChannel<Message, Message>,
+        mut event: Box<dyn GenericEvent>,
+    ) -> io::Result<()> {
+        let Some(address) = event
+            .downcast_mut::<SecurityDisconnectEvent>()
+            .map(|event| event.address())
+        else {
+            return channel.send_event(event);
+        };
+        let mut controller = SessionController::lock(&self.controller);
+        controller.execute(channel, address, Dtls::close);
+        controller.remove(channel, address, Ok(true));
+        Ok(())
+    }
+}
 
 impl ListenerAdapter<Message, Message> for SecurityHandler {
     async fn on_ready(
@@ -678,6 +697,82 @@ mod tests {
             "ready DTLS1_3"
         );
         assert_eq!(client_events.recv_timeout(TIMEOUT).unwrap(), "inactive");
+    }
+
+    struct DisconnectHandler;
+
+    impl EventListener<Message, Message> for DisconnectHandler {}
+
+    impl ListenerAdapter<Message, Message> for DisconnectHandler {
+        async fn on_message_received(
+            &mut self,
+            channel: &mut DatagramChannel<Message, Message>,
+            message: Message,
+        ) -> io::Result<()> {
+            let address = message.address();
+            if &message.data()[..] == b"leave" {
+                return channel.send_event(Box::new(SecurityDisconnectEvent::new(address)));
+            }
+            channel
+                .send_message(Message::new(message.into_data(), address))
+                .await
+        }
+
+        async fn write(
+            &mut self,
+            channel: &mut DatagramChannel<Message, Message>,
+            message: Message,
+        ) -> io::Result<()> {
+            channel.write(message)
+        }
+    }
+
+    #[test]
+    fn disconnect() {
+        let issuer = issuer();
+        let config = Arc::new(Config::default());
+        let certificate = certificate(&issuer);
+        let security = DefaultSecurityManagerBuilder::new().build();
+        let server = DefaultSocketManagerBuilder::new()
+            .set_local_address("127.0.0.1:0".parse().unwrap())
+            .add_event_listener_provider(move || {
+                SecurityHandler::new(
+                    Arc::clone(&config),
+                    certificate.clone(),
+                    Arc::clone(&security),
+                )
+            })
+            .add_event_listener_provider(|| DisconnectHandler)
+            .build()
+            .unwrap();
+        let address = server.local_address();
+        let (sender, first_events) = mpsc::channel();
+        let _first = socket_connect_manager(
+            Config::default(),
+            &issuer,
+            DefaultSecurityManagerBuilder::new(),
+            address,
+            b"leave".to_vec(),
+            sender,
+        );
+        assert_eq!(first_events.recv_timeout(TIMEOUT).unwrap(), "ready DTLS1_3");
+        assert_eq!(first_events.recv_timeout(TIMEOUT).unwrap(), "inactive");
+
+        let (sender, second_events) = mpsc::channel();
+        let _second = socket_connect_manager(
+            Config::default(),
+            &issuer,
+            DefaultSecurityManagerBuilder::new(),
+            address,
+            b"ping".to_vec(),
+            sender,
+        );
+
+        assert_eq!(
+            second_events.recv_timeout(TIMEOUT).unwrap(),
+            "ready DTLS1_3"
+        );
+        assert_eq!(second_events.recv_timeout(TIMEOUT).unwrap(), "echo");
     }
 
     #[test]

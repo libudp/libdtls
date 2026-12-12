@@ -107,9 +107,13 @@ belongs to:
 * `SecurityReadyEvent` - Fired once the handshake is complete, with the protocol
 * `SecurityInvalidEvent` - Fired if the handshake fails, times out or the certificate is not trusted, on a connected
   socket the channel is closed right after
-* `SecurityInactiveEvent` - Fired once the remote side closes the session with a `close_notify` alert
+* `SecurityInactiveEvent` - Fired once the session is closed with a `close_notify` alert, by the remote side or by a
+  `SecurityDisconnectEvent`
 * `SecurityShutdownEvent` - Fired if the session ends without a `close_notify` alert, so messages might be missing,
   unless your listener closed the channel first
+
+To close the session of a single remote address, and keep the others, your listener sends a `SecurityDisconnectEvent`
+with `send_event`.
 
 Your event listener could look like this:
 
