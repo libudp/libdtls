@@ -65,7 +65,7 @@ impl DefaultSecurityManagerBuilder {
     /// of the [`SecurityHandler`](crate::handle::SecurityHandler). A server that sends no certificate fails the
     /// handshake.
     ///
-    /// Default: the roots of the operating system, with
+    /// Default: the roots of the system, with
     /// [`Verifier`](rustls_platform_verifier::Verifier)
     pub fn set_issuer_manager(mut self, manager: Arc<dyn ServerCertVerifier>) -> Self {
         self.manager.issuer_manager = Some(manager);
@@ -131,8 +131,8 @@ impl DefaultSecurityManagerBuilder {
     /// with a key kept in a hardware security module or a key management service. Use a separate pool, not the
     /// [`socket_pool`](libudp::SocketManager::socket_pool), so the channels of the socket are not blocked.
     ///
-    /// Datagrams of a remote address that arrive while its step runs are dropped, and the remote side sends them
-    /// again. With a key in memory this only makes the handshake slower.
+    /// Datagrams of a remote address that are received while its step runs are dropped, and the remote side sends
+    /// them again. With a key in memory this only makes the handshake slower.
     ///
     /// Default: `None`, the handshake runs on the thread of the channel
     pub fn set_callback_pool(mut self, pool: ScheduledThreadPoolExecutor) -> Self {

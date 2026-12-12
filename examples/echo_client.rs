@@ -103,15 +103,15 @@ fn main() -> Result<(), Box<dyn Error>> {
         .nth(1)
         .unwrap_or_else(|| String::from("127.0.0.1:8443"))
         .parse()?;
-    let trusted = env::args()
+    let path = env::args()
         .nth(2)
         .unwrap_or_else(|| String::from("localhost.der"));
 
     // Trusts only the certificate of the server. Without a verifier, the roots of the operating system are trusted
     let mut roots = RootCertStore::empty();
-    roots.add(CertificateDer::from(fs::read(trusted)?))?;
+    roots.add(CertificateDer::from(fs::read(path)?))?;
     let provider = Arc::new(aws_lc_rs::default_provider());
-    let verifier =
+    let issuer_manager =
         WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider).build()?;
 
     // The engine of the server requires a certificate from the client too
@@ -123,7 +123,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     let config = Arc::new(Config::default());
     let security = DefaultSecurityManagerBuilder::new()
-        .set_issuer_manager(verifier)
+        .set_issuer_manager(issuer_manager)
         .build();
     let (ready, channels) = mpsc::channel();
     let manager = DefaultSocketManagerBuilder::new()

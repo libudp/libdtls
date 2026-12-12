@@ -54,7 +54,7 @@ impl SecurityReadyEvent {
         self.protocol
     }
 
-    /// Returns the secret key exported from the session for SRTP ([RFC 5764](https://www.rfc-editor.org/rfc/rfc5764)),
+    /// Returns the secret key derived from the session for SRTP ([RFC 5764](https://www.rfc-editor.org/rfc/rfc5764)),
     /// which both sides get the same, or `None` if the remote side did not offer SRTP.
     pub fn secret_data(&self) -> Option<&[u8]> {
         self.secret_data.as_deref().map(|data| &**data)

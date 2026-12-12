@@ -287,11 +287,11 @@ mod tests {
         let mut buffer = [0; 4096];
         let (length, client) = socket.recv_from(&mut buffer).unwrap();
         socket.send_to(&buffer[..length], address).unwrap();
-        let relay = socket.try_clone().unwrap();
+        let proxy = socket.try_clone().unwrap();
         std::thread::spawn(move || {
-            while let Ok((length, from)) = relay.recv_from(&mut buffer) {
+            while let Ok((length, from)) = proxy.recv_from(&mut buffer) {
                 let to = if from == client { address } else { client };
-                relay.send_to(&buffer[..length], to).ok();
+                proxy.send_to(&buffer[..length], to).ok();
             }
         });
         assert_eq!(
