@@ -94,7 +94,7 @@ impl ListenerAdapter<Message, Message> for TestHandler {
 
 struct Process {
     child: Child,
-    stdin: ChildStdin,
+    input: ChildStdin,
     lines: Receiver<String>,
 }
 
@@ -108,24 +108,24 @@ impl Process {
             .stderr(Stdio::null())
             .spawn()
             .expect("openssl must be installed");
-        let stdin = child.stdin.take().unwrap();
-        let stdout = child.stdout.take().unwrap();
+        let input = child.stdin.take().unwrap();
+        let output = child.stdout.take().unwrap();
         let (sender, lines) = mpsc::channel();
         thread::spawn(move || {
-            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            for line in BufReader::new(output).lines().map_while(Result::ok) {
                 sender.send(line.trim().to_owned()).ok();
             }
         });
         Self {
             child,
-            stdin,
+            input,
             lines,
         }
     }
 
     fn send(&mut self, text: &str) {
-        self.stdin.write_all(text.as_bytes()).unwrap();
-        self.stdin.flush().unwrap();
+        self.input.write_all(text.as_bytes()).unwrap();
+        self.input.flush().unwrap();
     }
 
     fn wait(&self, expected: &str) {
@@ -188,11 +188,11 @@ fn socket_manager(
     let mut roots = RootCertStore::empty();
     roots.add(issuer.der().clone()).unwrap();
     let provider = Arc::new(aws_lc_rs::default_provider());
-    let verifier = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider)
+    let issuer_manager = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider)
         .build()
         .unwrap();
     let security = DefaultSecurityManagerBuilder::new()
-        .set_issuer_manager(verifier)
+        .set_issuer_manager(issuer_manager)
         .build();
     let mut builder =
         DefaultSocketManagerBuilder::new().set_local_address("127.0.0.1:0".parse().unwrap());

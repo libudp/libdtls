@@ -50,7 +50,7 @@ impl SecurityManager {
     }
 
     /// The issuer manager that verifies the certificate of the server on a connected socket, or `None` if the roots of
-    /// the operating system are used.
+    /// the system are used.
     pub fn issuer_manager(&self) -> Option<&Arc<dyn ServerCertVerifier>> {
         self.issuer_manager.as_ref()
     }

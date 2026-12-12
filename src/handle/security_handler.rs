@@ -562,10 +562,10 @@ pub(crate) mod tests {
         let config = Arc::new(config);
         let certificate = certificate(issuer);
         let provider = Arc::new(aws_lc_rs::default_provider());
-        let verifier = WebPkiServerVerifier::builder_with_provider(roots(issuer), provider)
+        let issuer_manager = WebPkiServerVerifier::builder_with_provider(roots(issuer), provider)
             .build()
             .unwrap();
-        let security = security.set_issuer_manager(verifier).build();
+        let security = security.set_issuer_manager(issuer_manager).build();
         DefaultSocketManagerBuilder::new()
             .set_local_address("127.0.0.1:0".parse().unwrap())
             .set_remote_address(address)
@@ -882,7 +882,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn socket_psk_manager(
+    fn socket_key_manager(
         address: Option<SocketAddr>,
         key: &[u8],
         payload: Vec<u8>,
@@ -913,12 +913,12 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn psk() {
+    fn shared_key() {
         let (sender, server_events) = mpsc::channel();
-        let server = socket_psk_manager(None, b"secret", Vec::new(), sender);
+        let server = socket_key_manager(None, b"secret", Vec::new(), sender);
         let (sender, client_events) = mpsc::channel();
         let address = Some(server.local_address());
-        let _client = socket_psk_manager(address, b"secret", b"ping".to_vec(), sender);
+        let _client = socket_key_manager(address, b"secret", b"ping".to_vec(), sender);
 
         assert_eq!(
             client_events.recv_timeout(TIMEOUT).unwrap(),
@@ -932,12 +932,12 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn unknown_psk() {
+    fn unknown_shared_key() {
         let (sender, server_events) = mpsc::channel();
-        let server = socket_psk_manager(None, b"secret", Vec::new(), sender);
+        let server = socket_key_manager(None, b"secret", Vec::new(), sender);
         let (sender, _client_events) = mpsc::channel();
         let address = Some(server.local_address());
-        let _client = socket_psk_manager(address, b"other", b"ping".to_vec(), sender);
+        let _client = socket_key_manager(address, b"other", b"ping".to_vec(), sender);
 
         assert!(
             server_events
@@ -1000,10 +1000,11 @@ pub(crate) mod tests {
             DefaultSocketManagerBuilder::new().set_local_address("127.0.0.1:0".parse().unwrap());
         if let Some(address) = address {
             let provider = Arc::new(aws_lc_rs::default_provider());
-            let verifier = WebPkiServerVerifier::builder_with_provider(roots(issuer), provider)
-                .build()
-                .unwrap();
-            security = security.set_issuer_manager(verifier);
+            let issuer_manager =
+                WebPkiServerVerifier::builder_with_provider(roots(issuer), provider)
+                    .build()
+                    .unwrap();
+            security = security.set_issuer_manager(issuer_manager);
             builder = builder.set_remote_address(address);
         }
         let security = security.build();
@@ -1037,16 +1038,16 @@ pub(crate) mod tests {
         assert_eq!(server_profile, client_profile);
     }
 
-    static SIGNER_THREADS: Mutex<Vec<ThreadId>> = Mutex::new(Vec::new());
+    static SIGNATURE_THREADS: Mutex<Vec<ThreadId>> = Mutex::new(Vec::new());
 
     #[derive(Debug)]
     struct SlowKeyProvider;
 
     impl KeyProvider for SlowKeyProvider {
-        fn load_private_key(&self, key_der: &[u8]) -> Result<Box<dyn SigningKey>, CryptoError> {
+        fn load_private_key(&self, key: &[u8]) -> Result<Box<dyn SigningKey>, CryptoError> {
             let key = dimpl::crypto::aws_lc_rs::default_provider()
                 .key_provider
-                .load_private_key(key_der)?;
+                .load_private_key(key)?;
             Ok(Box::new(SlowSigningKey(key)))
         }
     }
@@ -1061,7 +1062,10 @@ pub(crate) mod tests {
             hash_alg: HashAlgorithm,
             out: &mut Buf,
         ) -> Result<(), CryptoError> {
-            SIGNER_THREADS.lock().unwrap().push(thread::current().id());
+            SIGNATURE_THREADS
+                .lock()
+                .unwrap()
+                .push(thread::current().id());
             self.0.sign(data, hash_alg, out)
         }
 
@@ -1139,19 +1143,23 @@ pub(crate) mod tests {
             "ready DTLS1_3"
         );
         let pool_thread = pool_threads.recv_timeout(TIMEOUT).unwrap();
-        let signer_threads = SIGNER_THREADS.lock().unwrap();
-        assert!(!signer_threads.is_empty());
-        assert!(signer_threads.iter().all(|thread| *thread == pool_thread));
+        let signature_threads = SIGNATURE_THREADS.lock().unwrap();
+        assert!(!signature_threads.is_empty());
+        assert!(
+            signature_threads
+                .iter()
+                .all(|thread| *thread == pool_thread)
+        );
     }
 
     #[derive(Clone, Copy)]
-    enum Fault {
+    enum Failure {
         Loss,
         Duplicate,
-        Reorder,
+        Delay,
     }
 
-    fn socket_proxy(server: SocketAddr, fault: Fault) -> SocketAddr {
+    fn socket_proxy(server: SocketAddr, failure: Failure) -> SocketAddr {
         let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
         socket
             .set_read_timeout(Some(Duration::from_millis(50)))
@@ -1180,13 +1188,13 @@ pub(crate) mod tests {
                 };
                 let data = &buffer[..length];
                 count += 1;
-                match fault {
-                    Fault::Loss if count == 1 || count == 4 => {}
-                    Fault::Duplicate => {
+                match failure {
+                    Failure::Loss if count == 1 || count == 4 => {}
+                    Failure::Duplicate => {
                         socket.send_to(data, to).ok();
                         socket.send_to(data, to).ok();
                     }
-                    Fault::Reorder => match held.take() {
+                    Failure::Delay => match held.take() {
                         Some((previous, previous_to)) => {
                             socket.send_to(data, to).ok();
                             socket.send_to(&previous, previous_to).ok();
@@ -1202,7 +1210,7 @@ pub(crate) mod tests {
         address
     }
 
-    fn echo_fault(fault: Fault) {
+    fn echo_failure(failure: Failure) {
         let issuer = issuer();
         let (sender, server_events) = mpsc::channel();
         let security = DefaultSecurityManagerBuilder::new();
@@ -1212,7 +1220,7 @@ pub(crate) mod tests {
             Config::default(),
             &issuer,
             DefaultSecurityManagerBuilder::new(),
-            socket_proxy(address, fault),
+            socket_proxy(address, failure),
             b"ping".to_vec(),
             sender,
         );
@@ -1230,17 +1238,17 @@ pub(crate) mod tests {
 
     #[test]
     fn loss() {
-        echo_fault(Fault::Loss);
+        echo_failure(Failure::Loss);
     }
 
     #[test]
     fn duplicate() {
-        echo_fault(Fault::Duplicate);
+        echo_failure(Failure::Duplicate);
     }
 
     #[test]
-    fn reorder() {
-        echo_fault(Fault::Reorder);
+    fn delay() {
+        echo_failure(Failure::Delay);
     }
 
     #[test]
