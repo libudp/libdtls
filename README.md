@@ -161,6 +161,12 @@ The handler itself has a few settings, which you collect in a `SecurityManager` 
 The name the certificate of the server is verified against is set on the handler with `set_endpoint`. Without it, the
 IP address of the server is used.
 
+To accept DTLS and plaintext datagrams on the same server socket, wrap the handler in a `SecurityLookupHandler`. A
+remote address starts a session with a DTLS handshake, and everything else it sends goes to your listeners as
+plaintext. A remote address with a session never gets or sends plaintext: its plaintext datagrams are dropped, and
+your messages to it fail with `NotConnected` once its session has ended. Your listeners tell the encrypted remote
+addresses by their `SecurityReadyEvent`.
+
 There are a few limits to keep in mind:
 
 - Only the certificate of the remote side is verified, without the rest of its chain, so it has to be signed by one of
