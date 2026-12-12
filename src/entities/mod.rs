@@ -14,6 +14,6 @@
  * limitations under the License.
  */
 
-mod session;
+mod connection;
 
-pub(crate) use session::{Session, invalid};
+pub(crate) use connection::{Connection, invalid};

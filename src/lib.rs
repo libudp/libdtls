@@ -22,7 +22,6 @@ mod entities;
 pub mod events;
 /// The handler that encrypts a channel.
 pub mod handle;
-mod managers;
 mod security_manager;
 mod utils;
 
