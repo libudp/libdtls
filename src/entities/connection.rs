@@ -48,11 +48,11 @@ enum SecurityPolicy {
 impl Connection {
     pub(crate) fn connect(
         mut engine: Dtls,
-        manager: Arc<dyn ServerCertVerifier>,
-        endpoint: ServerName<'static>,
+        policy: Option<(Arc<dyn ServerCertVerifier>, ServerName<'static>)>,
     ) -> Self {
         engine.set_active(true);
-        Self::new(engine, Some(SecurityPolicy::Connect(manager, endpoint)))
+        let policy = policy.map(|(manager, endpoint)| SecurityPolicy::Connect(manager, endpoint));
+        Self::new(engine, policy)
     }
 
     pub(crate) fn accept(engine: Dtls, manager: Option<Arc<dyn ClientCertVerifier>>) -> Self {

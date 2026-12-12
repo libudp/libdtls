@@ -63,11 +63,12 @@ use std::time::Instant;
 /// the server verifies the certificates of the clients with the
 /// [`accept_issuer_manager`](SecurityManager::accept_issuer_manager), if one is set. Only the leaf certificate is
 /// verified, because the engine does not keep the rest of the chain. A certificate that fails fires a
-/// [`SecurityInvalidEvent`] without an alert to the remote address.
+/// [`SecurityInvalidEvent`] without an alert to the remote address. A handler created with
+/// [`create`](SecurityHandler::create) uses a pre-shared key instead, and verifies no certificate.
 #[derive(Debug)]
 pub struct SecurityHandler {
     config: Arc<Config>,
-    certificate: DtlsCertificate,
+    certificate: Option<DtlsCertificate>,
     pub(crate) manager: Arc<SecurityManager>,
     endpoint: Option<ServerName<'static>>,
     pub(crate) controller: Arc<Mutex<SessionController>>,
@@ -80,6 +81,32 @@ impl SecurityHandler {
     pub fn new(
         config: Arc<Config>,
         certificate: DtlsCertificate,
+        manager: Arc<SecurityManager>,
+    ) -> Self {
+        Self::build(config, Some(certificate), manager)
+    }
+
+    /// Creates a new handler with the specified engine configuration and its pre-shared key, set with
+    /// [`with_psk_client`](dimpl::ConfigBuilder::with_psk_client) or
+    /// [`with_psk_server`](dimpl::ConfigBuilder::with_psk_server), with the settings of the specified
+    /// [`SecurityManager`].
+    ///
+    /// The sessions use DTLS 1.2, the only version the engine supports with a pre-shared key. The key authenticates
+    /// both sides, so the [`issuer_manager`](SecurityManager::issuer_manager), the
+    /// [`accept_issuer_manager`](SecurityManager::accept_issuer_manager) and the
+    /// [`endpoint`](SecurityHandler::set_endpoint) are not used.
+    ///
+    /// # Panics
+    ///
+    /// If the configuration has no pre-shared key.
+    pub fn create(config: Arc<Config>, manager: Arc<SecurityManager>) -> Self {
+        assert!(config.psk().is_some(), "config must have a pre-shared key");
+        Self::build(config, None, manager)
+    }
+
+    fn build(
+        config: Arc<Config>,
+        certificate: Option<DtlsCertificate>,
         manager: Arc<SecurityManager>,
     ) -> Self {
         let mut controller = SessionController::default();
@@ -130,6 +157,9 @@ impl SecurityHandler {
     }
 
     fn connection(&self, address: SocketAddr) -> Result<Connection, rustls::Error> {
+        if self.certificate.is_none() {
+            return Ok(Connection::connect(self.engine(), None));
+        }
         let manager: Arc<dyn ServerCertVerifier> = match &self.manager.issuer_manager {
             Some(manager) => Arc::clone(manager),
             None => Arc::new(Verifier::new(Arc::new(aws_lc_rs::default_provider()))?),
@@ -138,15 +168,18 @@ impl SecurityHandler {
             .endpoint
             .clone()
             .unwrap_or_else(|| ServerName::from(address.ip()));
-        Ok(Connection::connect(self.engine(), manager, endpoint))
+        Ok(Connection::connect(
+            self.engine(),
+            Some((manager, endpoint)),
+        ))
     }
 
     fn engine(&self) -> Dtls {
-        Dtls::new_auto(
-            Arc::clone(&self.config),
-            self.certificate.clone(),
-            Instant::now(),
-        )
+        let config = Arc::clone(&self.config);
+        match &self.certificate {
+            Some(certificate) => Dtls::new_auto(config, certificate.clone(), Instant::now()),
+            None => Dtls::new_12_psk(config, Instant::now()),
+        }
     }
 }
 
@@ -206,6 +239,7 @@ impl ListenerAdapter<Message, Message> for SecurityHandler {
                 controller.remove(channel, pending, Err(error));
             }
             let manager = self.manager.accept_issuer_manager.clone();
+            let manager = self.certificate.as_ref().and(manager);
             let session = Connection::accept(self.engine(), manager);
             controller.sessions.insert(address, session);
         }
@@ -303,6 +337,7 @@ pub(crate) mod tests {
     use crate::DefaultSecurityManagerBuilder;
     use crate::events::{SecurityInactiveEvent, SecurityReadyEvent};
     use bytes::BytesMut;
+    use dimpl::PskResolver;
     use libudp::entities::channel::concrete::ThreadChannel;
     use libudp::events::GenericEvent;
     use libudp::requests::sockactions::SocketAction;
@@ -773,6 +808,87 @@ pub(crate) mod tests {
             "ready DTLS1_3"
         );
         assert_eq!(second_events.recv_timeout(TIMEOUT).unwrap(), "echo");
+    }
+
+    #[derive(Debug)]
+    struct KeyResolver(Vec<u8>);
+
+    impl PskResolver for KeyResolver {
+        fn resolve(&self, _identity: &[u8]) -> Option<Vec<u8>> {
+            Some(self.0.clone())
+        }
+    }
+
+    fn socket_psk_manager(
+        address: Option<SocketAddr>,
+        key: &[u8],
+        payload: Vec<u8>,
+        callback: Sender<String>,
+    ) -> SocketManager {
+        let resolver = Arc::new(KeyResolver(key.to_vec()));
+        let config = match address {
+            Some(_) => Config::builder().with_psk_client(b"client".to_vec(), resolver),
+            None => Config::builder().with_psk_server(None, resolver),
+        };
+        let config = Arc::new(config.build().unwrap());
+        let security = DefaultSecurityManagerBuilder::new().build();
+        let mut builder =
+            DefaultSocketManagerBuilder::new().set_local_address("127.0.0.1:0".parse().unwrap());
+        if let Some(address) = address {
+            builder = builder.set_remote_address(address);
+        }
+        builder
+            .add_event_listener_provider(move || {
+                SecurityHandler::create(Arc::clone(&config), Arc::clone(&security))
+            })
+            .add_event_listener_provider(move || TestHandler {
+                callback: callback.clone(),
+                payload: payload.clone(),
+            })
+            .build()
+            .unwrap()
+    }
+
+    #[test]
+    fn psk() {
+        let (sender, server_events) = mpsc::channel();
+        let server = socket_psk_manager(None, b"secret", Vec::new(), sender);
+        let (sender, client_events) = mpsc::channel();
+        let address = Some(server.local_address());
+        let _client = socket_psk_manager(address, b"secret", b"ping".to_vec(), sender);
+
+        assert_eq!(
+            client_events.recv_timeout(TIMEOUT).unwrap(),
+            "ready DTLS1_2"
+        );
+        assert_eq!(client_events.recv_timeout(TIMEOUT).unwrap(), "echo");
+        assert_eq!(
+            server_events.recv_timeout(TIMEOUT).unwrap(),
+            "ready DTLS1_2"
+        );
+    }
+
+    #[test]
+    fn unknown_psk() {
+        let (sender, server_events) = mpsc::channel();
+        let server = socket_psk_manager(None, b"secret", Vec::new(), sender);
+        let (sender, _client_events) = mpsc::channel();
+        let address = Some(server.local_address());
+        let _client = socket_psk_manager(address, b"other", b"ping".to_vec(), sender);
+
+        assert!(
+            server_events
+                .recv_timeout(TIMEOUT)
+                .unwrap()
+                .starts_with("invalid")
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "config must have a pre-shared key")]
+    fn create() {
+        let security = DefaultSecurityManagerBuilder::new().build();
+        SecurityHandler::create(Arc::new(Config::default()), security);
     }
 
     #[test]
