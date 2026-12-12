@@ -74,12 +74,12 @@ impl Connection {
         &mut self,
         channel: &mut DatagramChannel<Message, Message>,
         address: SocketAddr,
+        buffer: &mut Vec<u8>,
     ) -> io::Result<bool> {
-        let mut buffer = vec![0; usize::from(u16::MAX)];
         let mut written = false;
         let mut closed = false;
         self.timeout = loop {
-            match self.engine.poll_output(&mut buffer) {
+            match self.engine.poll_output(buffer) {
                 Output::Packet(packet) => written |= write(channel, address, packet),
                 Output::BufferTooSmall { needed } => buffer.resize(needed, 0),
                 Output::Timeout(timeout) => break timeout,
