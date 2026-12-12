@@ -37,7 +37,7 @@ impl SecurityShutdownEvent {
     }
 
     /// Returns the error that describes the failure: [`UnexpectedEof`](io::ErrorKind::UnexpectedEof) when the channel
-    /// was disconnected, and [`InvalidData`](io::ErrorKind::InvalidData) when the remote side broke the protocol.
+    /// was disconnected, and [`InvalidData`](io::ErrorKind::InvalidData) when the remote side violated the protocol.
     pub fn error(&self) -> &io::Error {
         &self.error
     }

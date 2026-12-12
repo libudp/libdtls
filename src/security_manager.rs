@@ -46,13 +46,14 @@ impl SecurityManager {
         self.afk_timeout
     }
 
-    /// The verifier of the server certificate on a connected socket, or `None` if the roots of the operating system
-    /// are used.
+    /// The issuer manager that verifies the certificate of the server on a connected socket, or `None` if the roots of
+    /// the operating system are used.
     pub fn issuer_manager(&self) -> Option<&Arc<dyn ServerCertVerifier>> {
         self.issuer_manager.as_ref()
     }
 
-    /// The verifier of the client certificates on a socket that is not connected, or `None` if they are not verified.
+    /// The issuer manager that verifies the certificates of the clients on a socket that is not connected, or `None` if
+    /// they are not verified.
     pub fn accept_issuer_manager(&self) -> Option<&Arc<dyn ClientCertVerifier>> {
         self.accept_issuer_manager.as_ref()
     }

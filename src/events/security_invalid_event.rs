@@ -39,7 +39,7 @@ impl SecurityInvalidEvent {
     /// Returns the error that describes the failure: [`TimedOut`](io::ErrorKind::TimedOut) when the handshake took
     /// longer than the [`handshake_timeout`](dimpl::Config::handshake_timeout),
     /// [`UnexpectedEof`](io::ErrorKind::UnexpectedEof) when the channel was disconnected, and
-    /// [`InvalidData`](io::ErrorKind::InvalidData) when the remote side broke the protocol.
+    /// [`InvalidData`](io::ErrorKind::InvalidData) when the remote side violated the protocol.
     pub fn error(&self) -> &io::Error {
         &self.error
     }
