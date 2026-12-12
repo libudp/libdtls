@@ -46,7 +46,8 @@ use std::time::Instant;
 /// The next listeners read and write plaintext messages, each one a single record. Messages written to a remote
 /// address before its handshake is complete are kept and sent after it. A message longer than the
 /// [`max_message_length`](SecurityManager::max_message_length) fails with
-/// [`InvalidInput`](io::ErrorKind::InvalidInput). The
+/// [`InvalidInput`](io::ErrorKind::InvalidInput), and a message that does not fit the queue of the engine fails with
+/// [`WouldBlock`](io::ErrorKind::WouldBlock). The
 /// [`buffer_size`](libudp::DefaultSocketManagerBuilder::set_buffer_size) of the remote side has to fit the largest
 /// datagram, otherwise the datagram is cut off and its session ends.
 ///
@@ -181,7 +182,12 @@ impl ListenerAdapter<Message, Message> for SecurityHandler {
             controller.sessions.insert(address, session);
         }
         let timeout = controller.execute(channel, address, |engine| {
-            engine.handle_packet(message.data())
+            engine
+                .handle_packet(message.data())
+                .or_else(|error| match error {
+                    dimpl::Error::ReceiveQueueFull => Ok(()),
+                    error => Err(error),
+                })
         });
         drop(controller);
         SessionController::schedule(&self.controller, &self.config, channel, timeout);
@@ -232,12 +238,19 @@ impl ListenerAdapter<Message, Message> for SecurityHandler {
             session.queue.push_back(message.into_data());
             return Ok(());
         }
+        let mut result = Ok(());
         let timeout = controller.execute(channel, address, |engine| {
-            engine.send_application_data(message.data()).map(drop)
+            match engine.send_application_data(message.data()) {
+                Err(dimpl::Error::TransmitQueueFull) => {
+                    result = Err(io::ErrorKind::WouldBlock.into());
+                    Ok(())
+                }
+                sent => sent.map(drop),
+            }
         });
         drop(controller);
         SessionController::schedule(&self.controller, &self.config, channel, timeout);
-        Ok(())
+        result
     }
 
     async fn close(&mut self, channel: &mut DatagramChannel<Message, Message>) -> io::Result<()> {
@@ -259,6 +272,7 @@ mod tests {
     use crate::DefaultSecurityManagerBuilder;
     use crate::events::{SecurityInactiveEvent, SecurityReadyEvent};
     use bytes::BytesMut;
+    use libudp::entities::channel::concrete::ThreadChannel;
     use libudp::events::GenericEvent;
     use libudp::requests::sockactions::SocketAction;
     use libudp::{DefaultSocketManagerBuilder, SocketManager};
@@ -681,5 +695,112 @@ mod tests {
                 .recv_timeout(Duration::from_millis(500))
                 .is_err()
         );
+    }
+
+    struct ThreadHandler {
+        callback: Sender<ThreadChannel<Message, Message>>,
+    }
+
+    impl EventListener<Message, Message> for ThreadHandler {}
+
+    impl ListenerAdapter<Message, Message> for ThreadHandler {
+        async fn on_ready(
+            &mut self,
+            channel: &mut DatagramChannel<Message, Message>,
+        ) -> io::Result<()> {
+            self.callback.send(channel.thread_channel().clone()).ok();
+            channel.on_ready();
+            Ok(())
+        }
+
+        async fn on_message_received(
+            &mut self,
+            channel: &mut DatagramChannel<Message, Message>,
+            message: Message,
+        ) -> io::Result<()> {
+            channel.on_message_received(message);
+            Ok(())
+        }
+
+        async fn write(
+            &mut self,
+            channel: &mut DatagramChannel<Message, Message>,
+            message: Message,
+        ) -> io::Result<()> {
+            channel.write(message)
+        }
+    }
+
+    #[test]
+    fn enqueue() {
+        let issuer = issuer();
+        let config = Arc::new(Config::default());
+        let certificate = certificate(&issuer);
+        let security = DefaultSecurityManagerBuilder::new().build();
+        let (sender, channels) = mpsc::channel();
+        let (callback, server_events) = mpsc::channel();
+        let server = DefaultSocketManagerBuilder::new()
+            .set_local_address("127.0.0.1:0".parse().unwrap())
+            .add_event_listener_provider(move || {
+                SecurityHandler::new(
+                    Arc::clone(&config),
+                    certificate.clone(),
+                    Arc::clone(&security),
+                )
+            })
+            .add_event_listener_provider(move || ThreadHandler {
+                callback: sender.clone(),
+            })
+            .add_event_listener_provider(move || TestHandler {
+                callback: callback.clone(),
+                payload: Vec::new(),
+            })
+            .build()
+            .unwrap();
+        let channel = channels.recv_timeout(TIMEOUT).unwrap();
+        let server_address = server.local_address();
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket.set_read_timeout(Some(TIMEOUT)).unwrap();
+        let address = socket.local_addr().unwrap();
+        let (sender, client_events) = mpsc::channel();
+        let _client = socket_connect_manager(
+            Config::default(),
+            &issuer,
+            DefaultSecurityManagerBuilder::new(),
+            address,
+            vec![0; 1000],
+            sender,
+        );
+
+        let mut buffer = [0; 4096];
+        let (length, client_address) = socket.recv_from(&mut buffer).unwrap();
+        socket.send_to(&buffer[..length], server_address).unwrap();
+        let (length, _) = socket.recv_from(&mut buffer).unwrap();
+        for _ in 0..20 {
+            let message = Message::new(BytesMut::zeroed(1000), address);
+            channel.send_message(message).complete().unwrap();
+        }
+        socket.send_to(&buffer[..length], client_address).unwrap();
+        std::thread::spawn(move || {
+            while let Ok((length, from)) = socket.recv_from(&mut buffer) {
+                let to = if from == client_address {
+                    server_address
+                } else {
+                    client_address
+                };
+                socket.send_to(&buffer[..length], to).ok();
+            }
+        });
+
+        assert_eq!(
+            client_events.recv_timeout(TIMEOUT).unwrap(),
+            "ready DTLS1_3"
+        );
+        assert_eq!(client_events.recv_timeout(TIMEOUT).unwrap(), "echo");
+        assert_eq!(
+            server_events.recv_timeout(TIMEOUT).unwrap(),
+            "ready DTLS1_3"
+        );
+        assert_eq!(server_events.recv_timeout(TIMEOUT).unwrap(), "inactive");
     }
 }

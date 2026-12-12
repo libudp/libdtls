@@ -24,7 +24,6 @@ use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::server::danger::ClientCertVerifier;
 use std::collections::VecDeque;
 use std::io;
-use std::mem;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Instant;
@@ -82,7 +81,8 @@ impl Connection {
             match self.engine.poll_output(buffer) {
                 Output::Packet(packet) => written |= write(channel, address, packet),
                 Output::BufferTooSmall { needed } => buffer.resize(needed, 0),
-                Output::Timeout(timeout) => break timeout,
+                Output::Timeout(timeout) if !self.ready || self.queue.is_empty() => break timeout,
+                Output::Timeout(_) => self.enqueue()?,
                 Output::CloseNotify => closed = true,
                 output => self.handle(channel, address, output)?,
             }
@@ -132,13 +132,12 @@ impl Connection {
         if channel.remote_address().is_some() {
             channel.on_ready();
         }
-        self.enqueue()
+        Ok(())
     }
 
     fn enqueue(&mut self) -> io::Result<()> {
-        let engine = &mut self.engine;
-        for data in mem::take(&mut self.queue) {
-            engine.send_application_data(&data).map_err(invalid)?;
+        if let Some(data) = self.queue.pop_front() {
+            self.engine.send_application_data(&data).map_err(invalid)?;
         }
         Ok(())
     }
