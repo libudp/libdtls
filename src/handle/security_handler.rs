@@ -1464,4 +1464,81 @@ pub(crate) mod tests {
         );
         assert_eq!(server_events.recv_timeout(TIMEOUT).unwrap(), "inactive");
     }
+
+    struct SlowmodeHandler(Sender<bool>);
+
+    impl EventListener<Message, Message> for SlowmodeHandler {}
+
+    impl ListenerAdapter<Message, Message> for SlowmodeHandler {
+        async fn on_ready(
+            &mut self,
+            channel: &mut DatagramChannel<Message, Message>,
+        ) -> io::Result<()> {
+            let address = channel.remote_address().unwrap();
+            for _ in 0..100 {
+                let message = Message::new(BytesMut::zeroed(1000), address);
+                channel.send_message(message).queue(drop, drop)?;
+            }
+            Ok(())
+        }
+
+        async fn on_channel_update_slowmode(
+            &mut self,
+            channel: &mut DatagramChannel<Message, Message>,
+        ) -> io::Result<()> {
+            self.0.send(channel.is_locked()).ok();
+            Ok(())
+        }
+
+        async fn on_message_received(
+            &mut self,
+            _channel: &mut DatagramChannel<Message, Message>,
+            _message: Message,
+        ) -> io::Result<()> {
+            Ok(())
+        }
+
+        async fn write(
+            &mut self,
+            channel: &mut DatagramChannel<Message, Message>,
+            message: Message,
+        ) -> io::Result<()> {
+            channel.write(message)
+        }
+    }
+
+    #[test]
+    fn slowmode() {
+        let issuer = issuer();
+        let (sender, _server_events) = mpsc::channel();
+        let security = DefaultSecurityManagerBuilder::new();
+        let (_server, address) = socket_accept_manager(&issuer, security, sender);
+        let config = Arc::new(Config::default());
+        let certificate = certificate(&issuer);
+        let provider = Arc::new(aws_lc_rs::default_provider());
+        let issuer_manager = WebPkiServerVerifier::builder_with_provider(roots(&issuer), provider)
+            .build()
+            .unwrap();
+        let security = DefaultSecurityManagerBuilder::new()
+            .set_issuer_manager(issuer_manager)
+            .build();
+        let (sender, client_events) = mpsc::channel();
+        let _client = DefaultSocketManagerBuilder::new()
+            .set_local_address("127.0.0.1:0".parse().unwrap())
+            .set_remote_address(address)
+            .add_event_listener_provider(move || {
+                SecurityHandler::new(
+                    Arc::clone(&config),
+                    certificate.clone(),
+                    Arc::clone(&security),
+                )
+                .set_endpoint(ServerName::try_from("localhost").unwrap())
+            })
+            .add_event_listener_provider(move || SlowmodeHandler(sender.clone()))
+            .build()
+            .unwrap();
+
+        assert!(client_events.recv_timeout(TIMEOUT).unwrap());
+        assert!(!client_events.recv_timeout(TIMEOUT).unwrap());
+    }
 }
