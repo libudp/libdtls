@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-use crate::entities::{Session, invalid};
+use crate::entities::{Connection, invalid};
 use crate::events::{SecurityInactiveEvent, SecurityInvalidEvent, SecurityShutdownEvent};
 use dimpl::{Config, Dtls};
 use libudp::Message;
@@ -28,7 +28,7 @@ use std::time::Instant;
 
 #[derive(Debug, Default)]
 pub(crate) struct SessionController {
-    pub(crate) sessions: HashMap<SocketAddr, Session>,
+    pub(crate) sessions: HashMap<SocketAddr, Connection>,
     timeout: Option<Instant>,
 }
 

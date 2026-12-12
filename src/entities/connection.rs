@@ -15,32 +15,54 @@
  */
 
 use crate::events::SecurityReadyEvent;
-use crate::managers::IssuerManager;
 use bytes::BytesMut;
 use dimpl::{Dtls, Output};
 use libudp::Message;
 use libudp::entities::channel::middleman::DatagramChannel;
+use rustls::client::danger::ServerCertVerifier;
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::server::danger::ClientCertVerifier;
 use std::collections::VecDeque;
 use std::io;
 use std::mem;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Instant;
 
 #[derive(Debug)]
-pub(crate) struct Session {
+pub(crate) struct Connection {
     pub(crate) engine: Dtls,
-    issuer_manager: Option<IssuerManager>,
+    policy: Option<SecurityPolicy>,
     verified: bool,
     pub(crate) ready: bool,
     pub(crate) queue: VecDeque<BytesMut>,
     pub(crate) timeout: Instant,
 }
 
-impl Session {
-    pub(crate) fn new(engine: Dtls, issuer_manager: Option<IssuerManager>) -> Self {
+#[derive(Debug)]
+enum SecurityPolicy {
+    Connect(Arc<dyn ServerCertVerifier>, ServerName<'static>),
+    Accept(Arc<dyn ClientCertVerifier>),
+}
+
+impl Connection {
+    pub(crate) fn connect(
+        mut engine: Dtls,
+        manager: Arc<dyn ServerCertVerifier>,
+        endpoint: ServerName<'static>,
+    ) -> Self {
+        engine.set_active(true);
+        Self::new(engine, Some(SecurityPolicy::Connect(manager, endpoint)))
+    }
+
+    pub(crate) fn accept(engine: Dtls, manager: Option<Arc<dyn ClientCertVerifier>>) -> Self {
+        Self::new(engine, manager.map(SecurityPolicy::Accept))
+    }
+
+    fn new(engine: Dtls, policy: Option<SecurityPolicy>) -> Self {
         Self {
             engine,
-            issuer_manager,
+            policy,
             verified: false,
             ready: false,
             queue: VecDeque::new(),
@@ -122,16 +144,37 @@ impl Session {
     }
 
     fn verify(&mut self, certificate: &[u8]) -> io::Result<()> {
-        if let Some(manager) = &self.issuer_manager {
-            manager.verify(certificate)?;
+        if let Some(policy) = &self.policy {
+            policy.verify(certificate)?;
             self.verified = true;
         }
         Ok(())
     }
 
     fn is_verified(&self) -> bool {
-        let manager = self.issuer_manager.as_ref();
-        self.verified || !manager.is_some_and(IssuerManager::is_required)
+        let policy = self.policy.as_ref();
+        self.verified || !policy.is_some_and(SecurityPolicy::is_required)
+    }
+}
+
+impl SecurityPolicy {
+    fn verify(&self, certificate: &[u8]) -> io::Result<()> {
+        let certificate = CertificateDer::from(certificate);
+        let now = UnixTime::now();
+        let result = match self {
+            Self::Connect(manager, endpoint) => manager
+                .verify_server_cert(&certificate, &[], endpoint, &[], now)
+                .map(drop),
+            Self::Accept(manager) => manager.verify_client_cert(&certificate, &[], now).map(drop),
+        };
+        result.map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+    }
+
+    fn is_required(&self) -> bool {
+        match self {
+            Self::Connect(..) => true,
+            Self::Accept(manager) => manager.client_auth_mandatory(),
+        }
     }
 }
 

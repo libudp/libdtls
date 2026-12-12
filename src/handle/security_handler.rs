@@ -15,9 +15,8 @@
  */
 
 use crate::SecurityManager;
-use crate::entities::Session;
+use crate::entities::Connection;
 use crate::events::{SecurityInvalidEvent, SecurityShutdownEvent};
-use crate::managers::IssuerManager;
 use crate::utils::SessionController;
 use dimpl::{Config, Dtls, DtlsCertificate};
 use libudp::Message;
@@ -108,8 +107,8 @@ impl SecurityHandler {
         channel: &mut DatagramChannel<Message, Message>,
         address: SocketAddr,
     ) -> io::Result<()> {
-        let manager = match self.issuer_manager(address) {
-            Ok(manager) => manager,
+        let session = match self.connection(address) {
+            Ok(session) => session,
             Err(error) => {
                 let error = io::Error::new(io::ErrorKind::InvalidData, error);
                 channel.on_generic_event(Box::new(SecurityInvalidEvent::new(address, error)));
@@ -117,10 +116,7 @@ impl SecurityHandler {
                 return Ok(());
             }
         };
-        let mut engine = self.engine();
-        engine.set_active(true);
         let mut controller = SessionController::lock(&self.controller);
-        let session = Session::new(engine, Some(manager));
         controller.sessions.insert(address, session);
         let timeout = controller.execute(channel, address, |_| Ok(()));
         drop(controller);
@@ -128,7 +124,7 @@ impl SecurityHandler {
         Ok(())
     }
 
-    fn issuer_manager(&self, address: SocketAddr) -> Result<IssuerManager, rustls::Error> {
+    fn connection(&self, address: SocketAddr) -> Result<Connection, rustls::Error> {
         let manager: Arc<dyn ServerCertVerifier> = match &self.manager.issuer_manager {
             Some(manager) => Arc::clone(manager),
             None => Arc::new(Verifier::new(Arc::new(aws_lc_rs::default_provider()))?),
@@ -137,7 +133,7 @@ impl SecurityHandler {
             .endpoint
             .clone()
             .unwrap_or_else(|| ServerName::from(address.ip()));
-        Ok(IssuerManager::Connect(manager, endpoint))
+        Ok(Connection::connect(self.engine(), manager, endpoint))
     }
 
     fn engine(&self) -> Dtls {
@@ -181,7 +177,7 @@ impl ListenerAdapter<Message, Message> for SecurityHandler {
                 return Ok(());
             }
             let manager = self.manager.accept_issuer_manager.clone();
-            let session = Session::new(self.engine(), manager.map(IssuerManager::Accept));
+            let session = Connection::accept(self.engine(), manager);
             controller.sessions.insert(address, session);
         }
         let timeout = controller.execute(channel, address, |engine| {
