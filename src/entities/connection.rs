@@ -15,6 +15,7 @@
  */
 
 use crate::events::SecurityReadyEvent;
+use crate::utils::invalid;
 use bytes::BytesMut;
 use dimpl::{Dtls, KeyingMaterial, Output, SrtpProfile};
 use libudp::Message;
@@ -213,11 +214,4 @@ fn write(
     channel
         .write(Message::new(BytesMut::from(data), address))
         .is_ok()
-}
-
-pub(crate) fn invalid(error: dimpl::Error) -> io::Error {
-    match error {
-        dimpl::Error::Timeout(_) => io::Error::new(io::ErrorKind::TimedOut, error),
-        _ => io::Error::new(io::ErrorKind::InvalidData, error),
-    }
 }

@@ -16,4 +16,4 @@
 
 mod session_controller;
 
-pub(crate) use session_controller::SessionController;
+pub(crate) use session_controller::{SessionController, invalid};
