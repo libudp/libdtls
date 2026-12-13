@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-use crate::entities::{Connection, invalid};
+use crate::entities::Connection;
 use crate::events::{SecurityInactiveEvent, SecurityInvalidEvent, SecurityShutdownEvent};
 use dimpl::{Config, Dtls};
 use libudp::Message;
@@ -165,5 +165,12 @@ impl SessionController {
         }
         let sessions = self.sessions.values();
         sessions.map(|session| session.deadline(afk_timeout)).min()
+    }
+}
+
+pub(crate) fn invalid(error: dimpl::Error) -> io::Error {
+    match error {
+        dimpl::Error::Timeout(_) => io::Error::new(io::ErrorKind::TimedOut, error),
+        _ => io::Error::new(io::ErrorKind::InvalidData, error),
     }
 }

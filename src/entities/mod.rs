@@ -16,4 +16,4 @@
 
 mod connection;
 
-pub(crate) use connection::{Connection, invalid};
+pub(crate) use connection::Connection;
