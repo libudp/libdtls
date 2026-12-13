@@ -17,9 +17,9 @@
 use crate::entities::Connection;
 use crate::events::{SecurityInactiveEvent, SecurityInvalidEvent, SecurityShutdownEvent};
 use dimpl::{Config, Dtls};
-use libudp::Message;
 use libudp::entities::channel::middleman::DatagramChannel;
 use libudp::utils::concurrent::{DelayedCompletableFuture, enqueue};
+use libudp::{ManagerBase, Message};
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::SocketAddr;
@@ -110,7 +110,7 @@ impl SessionController {
         if delay > limit || state.timeout.is_some_and(|next| next <= timeout) {
             return;
         }
-        let executor = channel.socket_manager().socket_pool().provide();
+        let executor = channel.manager().socket_pool().provide();
         let Ok(delay) = executor.delay(delay) else {
             return;
         };

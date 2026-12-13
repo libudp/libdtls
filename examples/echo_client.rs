@@ -21,7 +21,7 @@ use libudp::entities::channel::middleman::DatagramChannel;
 use libudp::events::GenericEvent;
 use libudp::hooks::{EventListener, ListenerAdapter};
 use libudp::requests::sockactions::SocketAction;
-use libudp::{DefaultSocketManagerBuilder, Message};
+use libudp::{DefaultSocketManagerBuilder, ManagerBase, Message};
 use libudp_dtls::DefaultSecurityManagerBuilder;
 use libudp_dtls::events::{SecurityInvalidEvent, SecurityReadyEvent};
 use libudp_dtls::handle::SecurityHandler;

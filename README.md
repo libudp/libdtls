@@ -28,7 +28,7 @@ This library is available on crates.io. The latest version is always shown in th
 ```toml
 [dependencies]
 libudp-dtls = "$VERSION" # replace $VERSION with the latest version
-libudp = "0.8" # required for the SocketManager the handler is added to
+libudp = "0.9" # required for the SocketManager the handler is added to
 dimpl = "0.9" # required for the configuration and the certificate of the handler
 rustls = "0.23" # required for the verification of the certificates
 ```
