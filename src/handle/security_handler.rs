@@ -193,7 +193,7 @@ impl EventListener<Message, Message> for SecurityHandler {
     ) -> io::Result<()> {
         let Some(address) = event
             .downcast_mut::<SecurityDisconnectEvent>()
-            .map(|event| event.address())
+            .map(|event| event.remote_address())
         else {
             return channel.send_event(event);
         };

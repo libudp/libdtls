@@ -124,9 +124,9 @@ impl EventListener<Message, Message> for GameServer {
         mut event: Box<dyn GenericEvent>,
     ) -> io::Result<()> {
         if let Some(event) = event.downcast_mut::<SecurityReadyEvent>() {
-            println!("{} connected with {:?}", event.address(), event.protocol());
+            println!("{} connected with {:?}", event.remote_address(), event.protocol());
         } else if let Some(event) = event.downcast_mut::<SecurityInvalidEvent>() {
-            println!("{} failed: {}", event.address(), event.error());
+            println!("{} failed: {}", event.remote_address(), event.error());
         }
         Ok(())
     }

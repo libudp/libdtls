@@ -31,7 +31,7 @@ impl SecurityInactiveEvent {
     }
 
     /// Returns the address of the remote side.
-    pub fn address(&self) -> SocketAddr {
+    pub fn remote_address(&self) -> SocketAddr {
         self.address
     }
 }
