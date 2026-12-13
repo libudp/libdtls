@@ -42,15 +42,19 @@ impl EventListener<Message, Message> for EchoServerExample {
             // Every remote address has its own session, and its own handshake
             println!(
                 "Client {} connected with {:?}",
-                event.address(),
+                event.remote_address(),
                 event.protocol()
             );
         } else if let Some(event) = event.downcast_mut::<SecurityInvalidEvent>() {
             // A client that failed the handshake or did not finish it in time
-            println!("Client {} failed: {}", event.address(), event.error());
+            println!(
+                "Client {} failed: {}",
+                event.remote_address(),
+                event.error()
+            );
         } else if let Some(event) = event.downcast_mut::<SecurityInactiveEvent>() {
             // A client that closed its session with a close_notify alert
-            println!("Client {} disconnected", event.address());
+            println!("Client {} disconnected", event.remote_address());
         } else {
             channel.on_generic_event(event);
         }
