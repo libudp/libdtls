@@ -91,7 +91,9 @@ impl ListenerAdapter<Message, Message> for SecurityLookupHandler {
         if channel.remote_address().is_some() {
             return self.handler.on_message_received(channel, message).await;
         }
-        let address = message.address();
+        let Some(address) = message.address().as_socket() else {
+            return Ok(());
+        };
         let controller = &self.handler.controller;
         let has_session = SessionController::lock(controller)
             .sessions
@@ -122,7 +124,11 @@ impl ListenerAdapter<Message, Message> for SecurityLookupHandler {
         channel: &mut DatagramChannel<Message, Message>,
         message: Message,
     ) -> io::Result<()> {
-        if self.plaintext.contains(&message.address()) {
+        if message
+            .address()
+            .as_socket()
+            .is_some_and(|address| self.plaintext.contains(&address))
+        {
             return channel.write(message);
         }
         self.handler.write(channel, message).await
@@ -172,7 +178,7 @@ mod tests {
         ) -> io::Result<()> {
             let data = String::from_utf8_lossy(message.data()).into_owned();
             self.callback.send(data).ok();
-            let address = message.address();
+            let address = message.address().as_socket().unwrap();
             channel
                 .send_message(Message::new(message.into_data(), address))
                 .await
