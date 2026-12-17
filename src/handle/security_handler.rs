@@ -223,7 +223,9 @@ impl ListenerAdapter<Message, Message> for SecurityHandler {
         channel: &mut DatagramChannel<Message, Message>,
         message: Message,
     ) -> io::Result<()> {
-        let address = message.address();
+        let Some(address) = message.address().as_socket() else {
+            return Ok(());
+        };
         let session = {
             let mut controller = SessionController::lock(&self.controller);
             if controller.callbacks.contains(&address) {
@@ -341,7 +343,10 @@ impl ListenerAdapter<Message, Message> for SecurityHandler {
                 "message is too long to be sent",
             ));
         }
-        let address = message.address();
+        let address = message
+            .address()
+            .as_socket()
+            .ok_or(io::ErrorKind::NotConnected)?;
         let mut controller = SessionController::lock(&self.controller);
         if controller.callbacks.contains(&address) {
             return Err(io::ErrorKind::WouldBlock.into());
@@ -453,7 +458,7 @@ pub(crate) mod tests {
             message: Message,
         ) -> io::Result<()> {
             if self.payload.is_empty() {
-                let address = message.address();
+                let address = message.address().as_socket().unwrap();
                 return channel
                     .send_message(Message::new(message.into_data(), address))
                     .await;
@@ -807,7 +812,7 @@ pub(crate) mod tests {
             channel: &mut DatagramChannel<Message, Message>,
             message: Message,
         ) -> io::Result<()> {
-            let address = message.address();
+            let address = message.address().as_socket().unwrap();
             if &message.data()[..] == b"leave" {
                 return channel.send_event(Box::new(SecurityDisconnectEvent::new(address)));
             }
